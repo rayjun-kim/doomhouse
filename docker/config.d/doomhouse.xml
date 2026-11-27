@@ -1,0 +1,29 @@
+<!-- DoomHouse server config: web page handler + backup path + WAD location -->
+<clickhouse>
+    <!-- Where the loader SQL reads file('freedoom1.wad', 'RawBLOB') from -->
+    <user_files_path>/opt/doomhouse/user_files/</user_files_path>
+
+    <!-- GET / with no query string → answer with index.html from the doom.web table (the page lives in the database too).
+         Everything else (GET /?query=…, POST, /play, …) is the stock HTTP interface (<defaults/>) -->
+    <http_handlers>
+        <rule>
+            <url>/</url>
+            <methods>GET</methods>
+            <empty_query_string/>
+            <handler>
+                <type>predefined_query_handler</type>
+                <query>SELECT body FROM doom.web WHERE path = 'index.html' FORMAT RawBLOB</query>
+                <content_type>text/html; charset=utf-8</content_type>
+            </handler>
+        </rule>
+        <defaults/>
+    </http_handlers>
+
+    <!-- Load Dictionaries (map grids and textures, about 0.5 GB) at server start, so the first tick of the first game does not take seconds -->
+    <dictionaries_lazy_load>false</dictionaries_lazy_load>
+
+    <!-- Allow BACKUP DATABASE doom TO File('/backups/doom.zip') -->
+    <backups>
+        <allowed_path>/backups/</allowed_path>
+    </backups>
+</clickhouse>

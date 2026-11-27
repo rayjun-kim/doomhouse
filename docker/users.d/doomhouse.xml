@@ -1,0 +1,10 @@
+<!-- Local demo: lets the default user connect without a password from outside the container (through the port mapping).
+     The docker run in the README publishes it on 127.0.0.1:9090 only, so only this machine can connect. Set a password before exposing it. -->
+<clickhouse>
+    <users>
+        <default>
+            <networks replace="replace"><ip>::/0</ip></networks>
+            <access_management>1</access_management>
+        </default>
+    </users>
+</clickhouse>
