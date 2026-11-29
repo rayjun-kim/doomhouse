@@ -38,6 +38,9 @@ INSERT INTO web SELECT 'index.html', 'text/html; charset=utf-8', $doomweb$<!DOCT
   }
   .overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:rgba(0,0,0,.72); text-align:center; }
   .overlay.hidden { display:none; }
+  /* full-screen WAD pictures (title, intermission, ending) are drawn on the game canvas; the overlay then only holds a button at the bottom */
+  .overlay.screen-mode { background:transparent; justify-content:flex-end; padding-bottom:14px; }
+  .overlay.screen-mode #ovtitle, .overlay.screen-mode #ovmsg { display:none; }
   .overlay h2 { margin:0; color:var(--accent); font-size:22px; }
   button { font:inherit; background:#232733; color:var(--text); border:1px solid #39404f; padding:5px 12px; cursor:pointer; }
   button:hover { border-color:var(--accent); }
@@ -63,8 +66,7 @@ INSERT INTO web SELECT 'index.html', 'text/html; charset=utf-8', $doomweb$<!DOCT
   select, input[type=checkbox] { font:inherit; background:#232733; color:var(--text); border:1px solid #39404f; }
   .muted { color:var(--dim); }
   a { color:var(--blue); }
-  .hudmsg { position:absolute; left:0; right:0; top:8px; text-align:center; color:#fff; text-shadow:0 0 4px #000, 1px 1px 0 #000; font-size:15px; pointer-events:none; transition:opacity .4s; }
-  .hurt { position:absolute; inset:0; background:#c00; opacity:0; pointer-events:none; transition:opacity .25s; }
+  #ovl { position:absolute; inset:0; width:100%; height:100%; image-rendering:pixelated; pointer-events:none; }   /* menus and HUD messages (320×200, transparent) */
   .hudmap { position:absolute; left:8px; bottom:6px; color:#ddd; text-shadow:1px 1px 0 #000; font-size:12px; pointer-events:none; }
   footer { padding:8px 16px 16px; color:var(--dim); font-size:11px; border-top:1px solid var(--line); }
   @media (max-width: 1100px) {
@@ -89,15 +91,16 @@ INSERT INTO web SELECT 'index.html', 'text/html; charset=utf-8', $doomweb$<!DOCT
     <div class="screen">
       <div class="vp">
         <canvas id="view" width="640" height="400"></canvas>
-        <div class="hurt" id="hurt"></div>
-        <div class="hudmsg" id="hudmsg"></div>
+        <canvas id="ovl" width="320" height="200"></canvas>
         <div class="hudmap" id="hudmap"></div>
       </div>
       <canvas id="sbar" width="320" height="32"></canvas>
       <div class="overlay" id="ov">
         <h2 id="ovtitle">DOOMHOUSE</h2>
         <div id="ovmsg">Loading programs and palette from ClickHouse…</div>
-        <div id="mapPick" style="display:none">Map <select id="mapSel"></select></div>
+        <div id="mapPick" style="display:none">Map <select id="mapSel"></select> &nbsp; Skill <select id="skillSel">
+          <option value="1">I'm too young to die.</option><option value="2">Hey, not too rough.</option>
+          <option value="3" selected>Hurt me plenty.</option><option value="4">Ultra-Violence.</option><option value="5">Nightmare!</option></select></div>
         <button id="startBtn" style="display:none">Start game (then use the keyboard)</button>
         <div id="licBox" class="lic" style="display:none"></div>
       </div>
@@ -111,21 +114,20 @@ INSERT INTO web SELECT 'index.html', 'text/html; charset=utf-8', $doomweb$<!DOCT
       <table id="frameTbl"></table>
     </div>
     <div class="card" style="margin-top:12px">
-      <h3>Auto tuning</h3>
+      <h3>Settings</h3>
       <table id="ctlTbl"></table>
       <div style="margin-top:6px">
-        <label><input type="checkbox" id="auto" checked> Auto</label>
+        <label><input type="checkbox" id="snd" checked> Sound</label> <button id="sndTest" title="Play a gunshot now to check that this browser outputs sound">Test</button> <span id="sndState" class="muted" style="font-size:11px">(starts with the game)</span>
         In flight <select id="inf"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select>
       </div>
       <div style="margin-top:6px">
-        <select id="mode"><option value="render">With sprites</option><option value="render_lite">Scene only</option></select>
         <select id="res"></select>
       </div>
       <div style="margin-top:6px">
         Custom <input id="cw" type="number" min="16" max="1920" value="320" style="width:62px"> ×
         <input id="chh" type="number" min="10" max="1200" value="200" style="width:62px">
         <button id="applyRes">Apply</button>
-        <div class="muted" style="font-size:11px;margin-top:3px">Changing these by hand turns auto tuning off. A 16:10 ratio fits the screen.</div>
+        <div class="muted" style="font-size:11px;margin-top:3px">Default 320×200 (the original Doom resolution). A 16:10 ratio fits the screen. Kept in this browser.</div>
       </div>
     </div>
     <div class="card" style="margin-top:12px">
@@ -167,7 +169,8 @@ const AUTH = { user: P.get('user') || 'default', key: P.get('password') || '' };
 const BASE = location.origin + '/';
 async function ch(sql, params = {}, settings = {}, binary = false) {
   const q = new URLSearchParams({ database: 'doom', ...settings });
-  for (const k in params) q.set('param_' + k, params[k]);
+  // query parameters are parsed in TSV escaping: backslashes, tabs and newlines must be escaped
+  for (const k in params) q.set('param_' + k, typeof params[k] === 'string' ? params[k].replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n') : params[k]);
   const r = await fetch(BASE + '?' + q.toString(), { method: 'POST', body: sql,
     headers: { 'X-ClickHouse-User': AUTH.user, 'X-ClickHouse-Key': AUTH.key } });
   if (!r.ok) throw new Error((await r.text()).slice(0, 400));
@@ -196,22 +199,43 @@ $('keys').innerHTML = KEYDEF.map(([b, l, d]) => b ? `<div class="key" id="k${b}"
 KEYDEF.forEach(([b]) => { if (b) keyEls[b] = $('k' + b); });
 function setKey(bit, down) { const nk = down ? keys | bit : keys & ~bit; if (nk !== keys) { keys = nk; keysChangedAt = performance.now(); ackPending = true; }
   keyEls[bit].classList.toggle('down', down); }
-addEventListener('keydown', e => { const b = codeBit[e.code]; if (b) { setKey(b, true); e.preventDefault(); }
+addEventListener('keydown', e => { if (menuKey(e)) { e.preventDefault(); return; } const b = codeBit[e.code]; if (b) { setKey(b, true); e.preventDefault(); }
   const d = /^Digit([1-8])$/.exec(e.code); if (d) { wantWpn = +d[1]; e.preventDefault(); } });
 let wantWpn = 0;   // number keys 1–8 = switch weapon (sent with the next combat tick)
+let amap = false, amapScale = 5;   // automap on/off (Tab), map units per pixel at 320 wide (+/- zoom)
+addEventListener('keydown', e => {
+  if (e.code === 'Tab') { amap = !amap; e.preventDefault(); }
+  else if (amap && (e.code === 'Equal' || e.code === 'NumpadAdd')) amapScale = Math.max(1, amapScale / 1.25);
+  else if (amap && (e.code === 'Minus' || e.code === 'NumpadSubtract')) amapScale = Math.min(40, amapScale * 1.25);
+});
 addEventListener('keyup', e => { const b = codeBit[e.code]; if (b) { setKey(b, false); e.preventDefault(); } });
 addEventListener('blur', () => KEYDEF.forEach(([b]) => b && setKey(b, false)));
 
 // ───────────────────────── State ─────────────────────────
 let PROG = {}, PAL32 = new Uint32Array(256), SYS = {}, sess = 0, running = false;
-// Resolution is just a parameter (W, H) of the render query, so any value works. Below is the ladder the auto tuner moves along (in cost order).
-const RES = [[96, 60], [128, 80], [160, 100], [200, 125], [256, 160], [320, 200], [400, 250], [480, 300], [640, 400], [800, 500], [960, 600]];
-const LEVELS = [ ['render_lite', 96, 60], ['render_lite', 128, 80], ['render_lite', 160, 100],
-  ...RES.slice(1, 9).map(([W, H]) => ['render', W, H]) ];          // 3 scene-only levels + with sprites 128×80 to 640×400
-const cfg = { level: 4, inflight: 2, tickEvery: 1, auto: true, manual: null };
-const cur = () => cfg.manual || LEVELS[cfg.level];
+// Doom's 14 PLAYPAL palettes and ST_doPaletteStuff: damage → red (1–8), pickups → yellow (9–12), radiation suit → green (13), berserk → fading red
+let PALS = [], palIdx = 0, dmgCount = 0, bonusCount = 0, lastPalT = 0, prevHealth = null, prevItems = null, prevCmsg = '', sbIdx = null;
+function paletteTick(s) {
+  const now = performance.now(), tics = (now - lastPalT) * 0.035; lastPalT = now;
+  dmgCount = Math.max(0, dmgCount - tics); bonusCount = Math.max(0, bonusCount - tics);
+  let p = 0;
+  if (s && PALS.length === 14) {
+    const pw = s.pw || [], mt = +s.mtick, live = k => +pw[k] > mt && (+pw[k] - mt > 128 || ((+pw[k] - mt) & 8));
+    const bzc = +pw[1] > 0 ? 12 - ((mt - +pw[1]) >> 6) : 0, cnt = Math.max(dmgCount, bzc);
+    if (cnt > 0) p = 1 + Math.min(7, (cnt + 7) >> 3);
+    else if (bonusCount > 0) p = 9 + Math.min(3, (bonusCount + 7) >> 3);
+    else if (live(3)) p = 13;
+  }
+  if (p !== palIdx && PALS.length === 14) { palIdx = p; PAL32 = PALS[p]; repaintStbar(); }
+}
+// Resolution is just a parameter (W, H) of the render query, so any value works. It is fixed (default 320×200, the original) and only changes by hand:
+//   the game is never cut down to keep the frame rate up. If the server is slow, the frame rate drops instead.
+const RES = [[160, 100], [200, 125], [256, 160], [320, 200], [400, 250], [480, 300], [640, 400], [800, 500], [960, 600]];
+const cfg = { W: 320, H: 200, inflight: 2, tickEvery: 1 };
+try { const v = JSON.parse(localStorage.getItem('doomhouse.res') || 'null'); if (Array.isArray(v) && v.length === 2) { cfg.W = v[0]; cfg.H = v[1]; } } catch (e) {}
+const cur = () => ['render', cfg.W, cfg.H];
 const st = { frames: [], rlat: [], tlat: [], ticks: [], lightTicks: [], clat: [], combats: [], fpsHist: [], cpuHist: [], drawn: 0, lastDrawn: 0, errors: 0,
-             okStreak: 0, badStreak: 0, upLockUntil: 0, lastUpFrom: -1, frameBytes: 0, pixRows: 0 };
+             frameBytes: 0, pixRows: 0 };
 
 // ───────────────────────── Rendering (frame pipelining) ─────────────────────────
 const view = $('view'), vctx = view.getContext('2d');
@@ -219,7 +243,10 @@ const off = document.createElement('canvas'), octx = off.getContext('2d');
 let inflight = 0, frameSeq = 0, lastIssue = 0;
 function issueFrame() {
   const [prog, W, H] = cur(); const seq = ++frameSeq, t0 = performance.now(); inflight++;
-  ch(PROG[prog] + '\nFORMAT RowBinary', { sess, W, H }, { log_comment: 'doom_frame' }, true).then(buf => {
+  // Tab: the automap (lines drawn by ClickHouse) instead of the 3D view
+  const q = amap ? ch(PROG.automap + '\nFORMAT RowBinary', { sess, W, H, scale: amapScale * 320 / W }, { log_comment: 'doom_automap' }, true)
+                 : ch(PROG[prog] + '\nFORMAT RowBinary', { sess, W, H }, { log_comment: 'doom_frame' }, true);
+  q.then(buf => {
     const t1 = performance.now(); st.rlat.push(t1 - t0); if (st.rlat.length > 120) st.rlat.shift();
     if (seq <= st.lastDrawn) return;            // drop old frames that arrive late
     st.lastDrawn = seq; draw(buf, W, H); st.frames.push(t1); st.frameBytes = buf.byteLength; st.pixRows = buf.byteLength / 5;
@@ -236,6 +263,7 @@ function draw(buf, W, H) {
   vctx.imageSmoothingEnabled = false; vctx.drawImage(off, 0, 0, view.width, view.height);
 }
 function frameLoop() {
+  paletteTick(lastState);
   if (running) { const now = performance.now();
     if (inflight < cfg.inflight && now - lastIssue >= 1000 / 35 - 1) { lastIssue = now; issueFrame(); } }
   requestAnimationFrame(frameLoop);
@@ -248,7 +276,7 @@ function tickLoop() {
   if (running && !tickBusy) {
     const now = performance.now(), due = cfg.tickEvery * 1000 / 35;
     // With no input and nothing moving (doors and lifts stopped, speed 0) the state cannot change, so skip the tick and save CPU
-    const idle = keys === 0 && lastState && +lastState.moving_sectors === 0 && +lastState.speed === 0 && +lastState.keys === 0 || (lastState && +lastState.exited > 0);
+    const idle = keys === 0 && lastState && +lastState.moving_sectors === 0 && +lastState.speed === 0 && +lastState.keys === 0 && !+lastState.pending || (lastState && +lastState.exited > 0);
     if (idle && now - lastTickSent >= due - 1) { lastTickSent = now; st.idleTicks = (st.idleTicks || 0) + 1; }
     else if (now - lastTickSent >= due - 1) {
       // advance as many tics as real time has passed (at most 5) → game speed stays real-time even when the server is slow
@@ -274,9 +302,10 @@ let combatBusy = false, lastCombat = 0, combatCalm = false, combatSeq = 0;
 function combatLoop() {
   if (running && !combatBusy) {
     const now = performance.now(), active = !combatCalm || (keys & 256) || wantWpn;
-    const due = active ? cfg.tickEvery * 1000 / 35 : 500;
+    // the query steps every monster, missile and the weapon tic by tic over all the tics since the last call, so the rules do not depend on how often it runs
+    const due = active ? Math.max(cfg.tickEvery, 4) * 1000 / 35 : 500;
     if (now - lastCombat >= due - 1) {
-      const dt = Math.max(1, Math.min(active ? 5 : 18, Math.round((now - lastCombat) / (1000 / 35))));
+      const dt = Math.max(1, Math.min(18, Math.round((now - lastCombat) / (1000 / 35))));
       lastCombat = now; combatBusy = true; const t0 = now, wpn = wantWpn; wantWpn = 0;
       ch(PROG.tick_combat, { sess, keys, dt, wpn }, { async_insert: 0, log_comment: 'doom_combat' })
         .then(() => ch(PROG.combat_calm, { sess }))
@@ -300,10 +329,191 @@ function updateStbar(s) {
   if (k === sbKey || sbBusy) return;
   sbBusy = true;
   ch(PROG.stbar + '\nFORMAT RowBinary', { sess, look: faceLook, ouch }, { log_comment: 'doom_stbar' }, true).then(buf => {
-    sbKey = k; const u8 = new Uint8Array(buf); sbFb.fill(0xff000000);
-    for (let o = 0; o + 4 < u8.length; o += 5) sbFb[u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16)] = PAL32[u8[o + 4]];
-    sctx.putImageData(sbImg, 0, 0);
+    sbKey = k; sbIdx = new Uint8Array(buf); repaintStbar();
   }).catch(e => log('Status bar error: ' + e.message, 'warn')).finally(() => sbBusy = false);
+}
+function repaintStbar() {   // the bar keeps its palette indices, so a palette change only repaints
+  if (!sbIdx) return; const u8 = sbIdx; sbFb.fill(0xff000000);
+  for (let o = 0; o + 4 < u8.length; o += 5) sbFb[u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16)] = PAL32[u8[o + 4]];
+  sctx.putImageData(sbImg, 0, 0);
+}
+
+// ───────────────────────── Sound (DMX lumps decoded and sound events produced by ClickHouse) ─────────────────────────
+// The ticks append (sequence, DS lump, x, y) events to mon_live.snd / player_live.psnd; the page plays the new ones with Doom's
+// distance attenuation (full within 200 units, silent beyond 1200) and stereo separation.
+let AC = null, SFX = {}, sndSeq = { c: -1, p: -1 }, soundOn = true, MASTER = null;   // MASTER: a compressor every sound and the music go through, so overlapping shots do not clip
+// Browsers only let a page make sound after a click or key press, and may start or later put the AudioContext in 'suspended'.
+// So it is created on the first gesture and resumed on every later one; the settings panel shows its state.
+function sndStatus() { const el = $('sndState'); if (el) el.textContent = !AC ? '(starts with the game)' : !soundOn ? 'off' : AC.state === 'running' ? `on · ${Object.keys(SFX).length} effects` : document.hidden ? 'paused (tab hidden)' : `${AC.state} — click the game or press a key`; }
+function unlockSound() { if (!AC) { initSound().catch(e => log('Sound unavailable: ' + e.message, 'warn')); return; } if (soundOn && !document.hidden && AC.state !== 'running') AC.resume().then(sndStatus, () => {}); }
+addEventListener('pointerdown', unlockSound, true); addEventListener('keydown', unlockSound, true);
+async function initSound() {
+  if (AC) return; AC = new (window.AudioContext || window.webkitAudioContext)();
+  AC.onstatechange = sndStatus; if (AC.state !== 'running' && soundOn && !document.hidden) AC.resume().catch(() => {}); sndStatus();
+  MASTER = AC.createDynamicsCompressor(); MASTER.threshold.value = -18; MASTER.ratio.value = 8;
+  const out = AC.createGain(); out.gain.value = 0.55; MASTER.connect(out).connect(AC.destination);   // under the compressor's automatic make-up gain: peaks stay below full scale
+  const u8 = new Uint8Array(await ch(PROG.sfx + '\nFORMAT RowBinary', {}, {}, true)); let o = 0;
+  const vstr = () => { let n = 0, sh = 0, b; do { b = u8[o++]; n |= (b & 127) << sh; sh += 7; } while (b & 128); const v = u8.subarray(o, o + n); o += n; return v; };
+  while (o < u8.length) {
+    const name = new TextDecoder().decode(vstr()), rate = u8[o] | (u8[o + 1] << 8); o += 2; const pcm = vstr();
+    if (!pcm.length) continue;
+    // DMX sounds are 8-bit at 11025 Hz. Some browsers (Safari) cannot make buffers below 22050 Hz, so resample to the context's own rate (linear)
+    const k = (rate || 11025) / AC.sampleRate, n = Math.max(1, Math.floor(pcm.length / k)), buf = AC.createBuffer(1, n, AC.sampleRate), ch0 = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) { const x = i * k, j = Math.min(pcm.length - 1, x | 0), j2 = Math.min(pcm.length - 1, j + 1), f = x - j;
+                                  ch0[i] = ((pcm[j] * (1 - f) + pcm[j2] * f) - 128) / 128; }
+    SFX[name] = buf;
+  }
+  log(`Sound: ${Object.keys(SFX).length} effects loaded from the WAD (audio ${AC.state}, ${AC.sampleRate} Hz)`); sndStatus();
+}
+function playSound(name, x, y, s, when = 0) {
+  if (!AC || !soundOn || !SFX[name]) return;
+  if (AC.state !== 'running') { if (!document.hidden) AC.resume().catch(() => {}); return; }
+  const dx = x - +s.x, dy = y - +s.y, dist = Math.hypot(dx, dy);
+  if (dist > 1200) return;
+  const vol = dist < 200 ? 1 : (1200 - dist) / 1000, rel = Math.atan2(dy, dx) - +s.angle_deg * Math.PI / 180;
+  const src = AC.createBufferSource(), g = AC.createGain(), pan = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  src.buffer = SFX[name]; g.gain.value = vol * sfxVol / 8;   // menu default 8 = full sample volume
+  if (pan) { pan.pan.value = dist < 1 ? 0 : -Math.sin(rel) * 0.75; src.connect(g).connect(pan).connect(MASTER); } else src.connect(g).connect(MASTER);
+  src.start(when);
+}
+// Music: the MIDI lump (from programs['music']) on a small WebAudio synthesizer — square/saw/triangle/sine voices by GM instrument family,
+// filtered noise for the drum channel. Like Doom, the song loops; the menu's music volume scales it.
+let musicGain = null, musicTimer = 0, musicSong = '', musicStop = () => {};
+function parseMidi(u8) {
+  let o = 0; const r32 = () => (u8[o++] << 24 | u8[o++] << 16 | u8[o++] << 8 | u8[o++]) >>> 0, r16 = () => u8[o++] << 8 | u8[o++];
+  const vlq = () => { let v = 0, b; do { b = u8[o++]; v = (v << 7) | (b & 127); } while (b & 128); return v; };
+  if (r32() !== 0x4d546864) return null; r32(); r16(); const ntr = r16(), div = r16(); const ev = [];
+  for (let t = 0; t < ntr && o < u8.length; t++) {
+    while (o < u8.length && r32() !== 0x4d54726b) { o -= 3; }
+    const len = r32(), end = o + len; let tick = 0, run = 0;
+    while (o < end) {
+      tick += vlq(); let st = u8[o]; if (st & 128) o++; else st = run;
+      if (st === 0xff) { const ty = u8[o++], l = vlq(); if (ty === 0x51) ev.push({ tick, type: 'tempo', us: u8[o] << 16 | u8[o + 1] << 8 | u8[o + 2] }); o += l; }
+      else if (st === 0xf0 || st === 0xf7) { o += vlq(); }
+      else { run = st; const hi = st & 0xf0, chn = st & 15, a = u8[o++], b = (hi === 0xc0 || hi === 0xd0) ? 0 : u8[o++];
+        if (hi === 0x90 && b > 0) ev.push({ tick, type: 'on', chn, note: a, vel: b }); else if (hi === 0x80 || (hi === 0x90 && b === 0)) ev.push({ tick, type: 'off', chn, note: a });
+        else if (hi === 0xc0) ev.push({ tick, type: 'prog', chn, prog: a }); else if (hi === 0xb0 && a === 7) ev.push({ tick, type: 'vol', chn, v: b }); }
+    }
+    o = end;
+  }
+  ev.sort((x, y) => x.tick - y.tick); let us = 500000, last = 0, sec = 0;   // ticks → seconds through the tempo map
+  for (const e of ev) { sec += (e.tick - last) * us / div / 1e6; last = e.tick; e.t = sec; if (e.type === 'tempo') us = e.us; }
+  return { ev, len: sec };
+}
+async function playMusic(song) {
+  if (!AC || song === musicSong) return; musicStop(); musicSong = song;
+  const raw = new Uint8Array(await ch(PROG.music + '\nFORMAT RowBinary', { song }, {}, true)); if (raw.length < 4) return;
+  let o = 0, n = 0, sh = 0, b; do { b = raw[o++]; n |= (b & 127) << sh; sh += 7; } while (b & 128);
+  const midi = parseMidi(raw.subarray(o, o + n)); if (!midi || !midi.ev.length) return;
+  if (!musicGain) { musicGain = AC.createGain(); musicGain.connect(MASTER); }
+  // Look-ahead scheduler: only the notes of the next 0.6 s exist as audio nodes at any time. A whole song (E1M1 has 5,483 notes) would put
+  // ~11,000 nodes on the browser's audio thread, which every tab shares.
+  const noise = AC.createBuffer(1, AC.sampleRate / 2, AC.sampleRate); const nd = noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  const ev = midi.ev, on = {}; let idx = 0, start = AC.currentTime + 0.1, prog = new Array(16).fill(0), cvol = new Array(16).fill(100), alive = true;
+  const stopAll = () => { for (const k in on) { try { on[k].osc.stop(); } catch (e) {} } };
+  musicStop = () => { alive = false; clearInterval(musicTimer); stopAll(); };
+  const pump = () => {
+    if (!alive) return;
+    const horizon = AC.currentTime + 0.6;
+    while (alive) {
+      if (idx >= ev.length) {   // loop like Doom: restart after the last event, with fresh channel state
+        start += midi.len + 0.5; idx = 0; prog = new Array(16).fill(0); cvol = new Array(16).fill(100); stopAll();
+        for (const k in on) delete on[k];
+      }
+      const e = ev[idx], t = start + e.t; if (t > horizon) break; idx++;
+      if (t < AC.currentTime - 0.05 && e.type === 'on') continue;   // fell behind (tab was in the background): skip instead of piling notes up
+      if (e.type === 'prog') prog[e.chn] = e.prog; else if (e.type === 'vol') cvol[e.chn] = e.v;
+      else if (e.type === 'on') {
+        const g = AC.createGain(), v = 0.08 * (e.vel / 127) * (cvol[e.chn] / 127);
+        if (e.chn === 9) {   // drums: a short noise burst, low notes darker
+          const src = AC.createBufferSource(), f = AC.createBiquadFilter(); src.buffer = noise; f.type = e.note < 40 ? 'lowpass' : 'highpass'; f.frequency.value = e.note < 40 ? 150 : 2000 + e.note * 40;
+          g.gain.setValueAtTime(v * 3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + (e.note < 40 ? 0.25 : 0.12)); src.connect(f).connect(g).connect(musicGain); src.start(t); src.stop(t + 0.3);
+        } else {
+          const p = prog[e.chn], osc = AC.createOscillator(), key = e.chn * 128 + e.note;
+          if (on[key]) { try { on[key].osc.stop(t); } catch (x) {} }
+          osc.type = p < 8 ? 'triangle' : p < 32 ? 'square' : p < 40 ? 'triangle' : p < 56 ? 'sawtooth' : p < 80 ? 'square' : p < 96 ? 'sawtooth' : 'sine';
+          osc.frequency.value = 440 * Math.pow(2, (e.note - 69) / 12); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.01);
+          osc.connect(g).connect(musicGain); osc.start(t); osc.stop(t + 8); on[key] = { osc, g };   // a note never rings longer than 8 s
+        }
+      } else if (e.type === 'off') { const k = on[e.chn * 128 + e.note]; if (k) { k.g.gain.setTargetAtTime(0, t, 0.05); k.osc.stop(t + 0.3); delete on[e.chn * 128 + e.note]; } }
+    }
+  };
+  pump(); musicTimer = setInterval(pump, 200);
+}
+setInterval(() => { if (musicGain) musicGain.gain.value = musVol / 15; }, 250);
+
+function playEvents(s) {
+  for (const [key, list] of [['c', s.snd || []], ['p', s.psnd || []]]) {
+    const top = list.length ? Math.max(...list.map(e => +e[0])) : -1;
+    if (sndSeq[key] < 0 || top < sndSeq[key] - 64 * 100000) { sndSeq[key] = top; continue; }   // first sight of a list (new game/map): don't replay history
+    // a query covers several tics: play each event at its own tic (sequence = tic × 64 + n), 35 tics per second from now,
+    // so a chaingun burst keeps its rhythm instead of arriving in clumps at the query rate
+    const fresh = list.filter(e => +e[0] > sndSeq[key]);
+    if (fresh.length && AC) {
+      const t0 = Math.min(...fresh.map(e => Math.floor(+e[0] / 64))), base = AC.currentTime + 0.01;
+      for (const e of fresh) playSound(e[1], +e[2], +e[3], s, base + Math.min(1, (Math.floor(+e[0] / 64) - t0) / 35));
+    }
+    sndSeq[key] = Math.max(sndSeq[key], top);
+  }
+}
+
+// ───────────────────────── Menus, HUD messages, save/load (layers drawn by ClickHouse from the WAD's M_* graphics and font) ─────────────────────────
+const ovl = $('ovl'), octx2 = ovl.getContext('2d');
+let menu = null, menuCur = 0, menuSkull = 0, menuEp = 1, wasRunning = false, msgsOn = true, sfxVol = 8, musVol = 8, quitN = 0, hudText = '', hudUntil = 0;
+const MENUS = {   // selectable rows per menu (null = an empty line the cursor skips), as in m_menu.c
+  main: ['new', 'options', 'load', 'save', 'readthis', 'quit'], episode: [1, 2, 3, 4], skill: [1, 2, 3, 4, 5],
+  options: ['endgame', 'messages', 'detail', 'size', null, 'mouse', null, 'sound'], sound: ['sfx', null, 'music', null],
+  load: [0, 1, 2, 3, 4, 5], save: [0, 1, 2, 3, 4, 5], readthis: [0], quit: [0] };
+let clientId = 'anon'; try { clientId = localStorage.getItem('doomhouse.id') || (localStorage.setItem('doomhouse.id', Math.random().toString(36).slice(2)), localStorage.getItem('doomhouse.id')); } catch (e) {}
+let SAVES = [];
+async function refreshSaves() { SAVES = jsonRows(await ch(PROG.saves + '\nFORMAT JSONEachRow', { prefix: clientId + ':' })); }
+function slotText() { return [0, 1, 2, 3, 4, 5].map(i => { const r = SAVES.find(x => x.slot === `${clientId}:${i}`); const m = r && MAPS.find(x => +x.map === +r.map);
+  return r ? (m ? (m.title || m.name) : 'saved').toUpperCase().slice(0, 24) : 'EMPTY SLOT'; }).join('\n'); }
+async function drawOverlay() {
+  octx2.clearRect(0, 0, 320, 200); const img = octx2.createImageData(320, 200), fb = new Uint32Array(img.data.buffer);
+  const paint = buf => { const u8 = new Uint8Array(buf); for (let o = 0; o + 4 < u8.length; o += 5) fb[u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16)] = PAL32[u8[o + 4]]; };
+  if (menu) paint(await ch(PROG.menu + '\nFORMAT RowBinary', { menu, cur: menuCur, skull: menuSkull, msgs: msgsOn ? 1 : 0, sfxv: sfxVol, musv: musVol, quit: quitN, slots: slotText() }, {}, true));
+  else if (hudText && performance.now() < hudUntil) paint(await ch(PROG.hudtext + '\nFORMAT RowBinary', { text: hudText }, {}, true));
+  octx2.putImageData(img, 0, 0);
+}
+function hudMessage(t) { if (!msgsOn || !t) return; hudText = t; hudUntil = performance.now() + 4000; drawOverlay(); setTimeout(() => { if (performance.now() >= hudUntil) drawOverlay(); }, 4050); }   // HU_MSGTIMEOUT 4 s
+setInterval(() => { if (menu) { menuSkull ^= 1; drawOverlay(); } }, 8000 / 35);   // the skull blinks every 8 tics
+function openMenu(m) { if (!menu) { wasRunning = running; running = false; } menu = m; menuCur = MENUS[m].findIndex(x => x !== null); if (m === 'load' || m === 'save') refreshSaves().then(drawOverlay); drawOverlay(); }
+function closeMenu() { menu = null; drawOverlay(); if (wasRunning) resume(); }
+async function saveGame(i) { const slot = `${clientId}:${i}`; await ch(PROG.save_pl, { slot, sess }); await ch(PROG.save_mon, { slot, sess }); hudMessage(dict('GGSAVED') || 'game saved.'); }
+async function loadGame(i) {
+  const slot = `${clientId}:${i}`; await refreshSaves(); if (!SAVES.find(x => x.slot === slot)) return;
+  if (!sess) sess = Math.floor(Math.random() * 2 ** 40) + 1;
+  await ch(PROG.load_pl, { slot, sess }, { async_insert: 0 }); await ch(PROG.load_mon, { slot, sess }, { async_insert: 0 });
+  initSound().catch(() => {}); sndSeq = { c: -1, p: -1 }; lastState = null; quiet = false; combatCalm = false; wasRunning = true; menu = null; drawOverlay(); resume();
+}
+let DSTR = {}; const dict = k => DSTR[k];
+function menuKey(e) {
+  if (!menu) {
+    if (e.code === 'Escape' && sess) { openMenu('main'); return true; }
+    if (e.code === 'F6' && running) { saveGame(5); return true; }                // quicksave into the last slot
+    if (e.code === 'F9' && sess) { loadGame(5); return true; }                   // quickload
+    return false;
+  }
+  const rows = MENUS[menu], move = d => { do { menuCur = (menuCur + d + rows.length) % rows.length; } while (rows[menuCur] === null); drawOverlay(); };
+  if (menu === 'quit') { if (e.code === 'KeyY') { menu = null; drawOverlay(); running = false; showTitle(); } else { menu = 'main'; drawOverlay(); } return true; }
+  if (menu === 'readthis') { menu = 'main'; drawOverlay(); return true; }
+  if (e.code === 'ArrowUp') move(-1); else if (e.code === 'ArrowDown') move(1);
+  else if (e.code === 'Escape') closeMenu();
+  else if (e.code === 'Backspace') { menu = { episode: 'main', skill: 'episode', options: 'main', sound: 'options', load: 'main', save: 'main' }[menu] || null; if (!menu) closeMenu(); else { menuCur = 0; drawOverlay(); } }
+  else if (menu === 'sound' && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) {
+    const d = e.code === 'ArrowLeft' ? -1 : 1; if (rows[menuCur] === 'sfx') sfxVol = Math.max(0, Math.min(15, sfxVol + d)); else musVol = Math.max(0, Math.min(15, musVol + d)); drawOverlay();
+  } else if (e.code === 'Enter' || e.code === 'Space') {
+    const it = rows[menuCur];
+    if (menu === 'main') { if (it === 'new') openMenu('episode'); else if (it === 'options') openMenu('options'); else if (it === 'load') openMenu('load');
+      else if (it === 'save') { if (sess && wasRunning) openMenu('save'); } else if (it === 'readthis') { menu = 'readthis'; drawOverlay(); } else { quitN = Math.floor(Math.random() * 15); menu = 'quit'; drawOverlay(); } }
+    else if (menu === 'episode') { menuEp = it; openMenu('skill'); menuCur = 2; drawOverlay(); }
+    else if (menu === 'skill') { menu = null; drawOverlay(); $('skillSel').value = it; newGame((menuEp - 1) * 9 + 1).catch(err => log('Start error: ' + err.message, 'bad')); }
+    else if (menu === 'options') { if (it === 'endgame') { menu = null; drawOverlay(); running = false; showTitle(); } else if (it === 'messages') { msgsOn = !msgsOn; drawOverlay(); } else if (it === 'sound') openMenu('sound'); }
+    else if (menu === 'load') loadGame(it).catch(err => log('Load error: ' + err.message, 'bad'));
+    else if (menu === 'save') saveGame(it).then(closeMenu).catch(err => log('Save error: ' + err.message, 'bad'));
+  }
+  return true;
 }
 
 // ───────────────────────── State and metrics polling ─────────────────────────
@@ -319,18 +529,24 @@ async function pollState() {
     const inv = +s.inv, keyName = [[1, 'blue'], [2, 'yellow'], [4, 'red']].filter(([b]) => inv & b).map(([, n]) => n).join(' ') || 'none';
     table('state', [['Map', `${s.map_name}`], ['Tick (game time)', `${s.tick} <span class="muted">(${(s.tick / 35).toFixed(1)}s)</span>`],
       ['Position x, y', `${s.x}, ${s.y}`], ['Floor height z', s.z], ['Angle', s.angle_deg + '°'], ['Sector', s.sector],
-      ['Speed (units/tic)', s.speed], ['Moving doors/lifts/floors', s.moving_sectors], ['Keys', keyName], ['Items', `${s.items} / ${s.items_total}`],
+      ['Speed (units/tic)', s.speed], ['Moving doors/lifts/floors', s.moving_sectors], ['Keys', keyName], ['Items', `${s.items} / ${s.items_total}`], ['Secrets', `${s.secrets} / ${s.secrets_total}`],
+      ['Powerups', ['invulnerable', 'berserk', 'invisible', 'radiation suit', 'map', 'light amp'].map((n, k) => {
+          const e = +(s.pw || [])[k], left = e - +s.mtick; return (k === 1 || k === 4) ? (e > 0 ? n : '') : (left > 0 ? `${n} ${(left / 35).toFixed(0)}s` : ''); })
+        .filter(Boolean).join(', ') || 'none'],
       ['Health / armor', `${s.health} / ${s.armor}`], ['Weapon / ammo', `${s.weapon} / ${s.ammo_all.join(' · ')}`],
       ['Monsters killed / awake', `${s.kills} / ${s.monsters} · ${s.awake}`],
       ['Key bits stored in the DB', dbk + ' (0b' + dbk.toString(2).padStart(9, '0') + ')']]);
     updateStbar(s);
-    $('hurt').style.opacity = +s.hurt_ms < 250 ? 0.35 : 0;
-    if (s.cmsg && s.cmsg !== lastCmsg) { lastCmsg = s.cmsg; $('hudmsg').textContent = s.cmsg; $('hudmsg').style.opacity = 1; log('Game: ' + s.cmsg);
-      clearTimeout(msgTimer); msgTimer = setTimeout(() => $('hudmsg').style.opacity = 0, 2500); }
+    // palette counters like Doom: damagecount += damage, bonuscount += 6 per pickup
+    if (prevHealth !== null && +s.health < prevHealth) dmgCount = Math.min(100, dmgCount + (prevHealth - +s.health));
+    if ((prevItems !== null && +s.items > prevItems) || (s.cmsg && s.cmsg !== prevCmsg && /^(Picked|You got)/.test(s.cmsg))) bonusCount += 6;
+    prevHealth = +s.health; prevItems = +s.items; prevCmsg = s.cmsg;
+    playEvents(s); if (running && s.map_name) playMusic(s.map_name).catch(() => {});
+    if (s.cmsg && s.cmsg !== lastCmsg) { lastCmsg = s.cmsg; hudMessage(s.cmsg); log('Game: ' + s.cmsg); }
     if (+s.dead === 1 && running) died();
     $('hudmap').textContent = `${s.map_name} · kills ${s.kills}/${s.monsters} · items ${s.items}/${s.items_total}`;
     if (s.msg && (+s.msg_tick !== lastMsgTick || s.map_name !== lastMsgMap)) { lastMsgTick = +s.msg_tick; lastMsgMap = s.map_name;
-      $('hudmsg').textContent = s.msg; $('hudmsg').style.opacity = 1; log('Game: ' + s.msg); clearTimeout(msgTimer); msgTimer = setTimeout(() => $('hudmsg').style.opacity = 0, 2500); }
+      hudMessage(s.msg); log('Game: ' + s.msg); }
     if (+s.exited > 0 && running) finish(+s.exited);
   } catch (e) { log('State query error: ' + e.message, 'warn'); }
 }
@@ -352,40 +568,20 @@ async function pollMetrics() {
   } catch (e) { log('Metrics query error: ' + e.message, 'warn'); }
 }
 
-// ───────────────────────── Auto tuning ─────────────────────────
-// Hardware calibration: time the frame and tick queries a few times on this server and pick the highest quality and in-flight count that can hold 35 fps.
-//   frame cost = fixed part (analysis, planning) + per-pixel part. Measuring two resolutions (160×100, 640×400) separates them.
-//   The fixed part dominates, so with enough cores high resolution is almost free (6 cores: 160×100 about 60 ms, 640×400 about 75 ms).
-//   CPU budget = cores × 1000 ms/s × 60 % (room for contention between concurrent queries and metrics polling; 75 % on a 6-core VM dropped to 28 fps in combat),
-//   usage = 35 × frame cost + tick and combat tick cost per second (in combat). The tick interval keeps the core-count default and only quality is chosen; if even the lowest quality does not fit, the tick interval grows.
+// ───────────────────────── Pipelining ─────────────────────────
+// Start-up measurement: time the frame query at the chosen resolution and keep enough requests in flight to cover its latency at 35 fps.
+//   This only overlaps requests; it never changes what is drawn or how the game runs.
 async function calibrate(cores) {
-  const cs = Math.floor(Math.random() * 2 ** 40) + 1;   // a session just for calibration (separate from the game session)
-  await ch(PROG.new_game, { sess: cs, map: 1 }, { async_insert: 0 }); await ch(PROG.mon_init, { sess: cs }, { async_insert: 0 });
-  const med = async (sql, p, settings = {}) => { const ts = []; for (let i = 0; i < 3; i++) { const t0 = performance.now(); await ch(sql, p, settings); ts.push(performance.now() - t0); } return pct(ts, .5); };
-  const fit = async prog => {
-    const a = await med(PROG[prog] + '\nFORMAT Null', { sess: cs, W: 160, H: 100 }), b = await med(PROG[prog] + '\nFORMAT Null', { sess: cs, W: 640, H: 400 });
-    const per = Math.max(0, (b - a) / (640 * 400 - 160 * 100)); return { fix: Math.max(1, a - per * 160 * 100), per };
-  };
-  const m = { render: await fit('render'), render_lite: await fit('render_lite') };
-  const tk = await med(PROG.tick, { sess: cs, seq: 1, keys: 0, dt: 1 }, { async_insert: 0 }),
-        tm = await med(PROG.tick_move, { sess: cs, seq: 1, keys: 0, dt: 1 }, { async_insert: 0 }),
-        tc = await med(PROG.tick_combat, { sess: cs, keys: 0, dt: 1, wpn: 0 }, { async_insert: 0 });
-  const budget = cores * 1000 * 0.6, frameMs = i => { const [p, W, H] = LEVELS[i]; return m[p].fix + m[p].per * W * H; };
-  const tickLoad = every => 35 / every * (0.2 * tk + 0.8 * tm + tc);      // about 80 % of ticks are movement-only; in combat the combat tick runs at the same interval
-  const cost = (i, every) => 35 * frameMs(i) + tickLoad(every);
-  let level = 0, every = cfg.tickEvery;
-  for (; every <= 5; every++) { level = LEVELS.length - 1; while (level > 0 && cost(level, every) > budget) level--; if (cost(level, every) <= budget) break; }
-  every = Math.min(every, 5);
-  cfg.level = level; cfg.tickEvery = every;
-  cfg.inflight = Math.max(1, Math.min(6, Math.max(1, cores - 1), Math.ceil(35 * frameMs(level) / 1000 * 1.25)));   // enough overlap for latency × 35 fps
-  cfg.model = { budget, cost };
-  log(`Hardware calibration: frame fixed cost ${m.render.fix | 0}ms + ${(m.render.per * 1e3).toFixed(2)}µs per pixel (scene only ${m.render_lite.fix | 0}ms), ` +
-      `tick ${tk | 0}/${tm | 0}ms, combat ${tc | 0}ms → expected use ${cost(level, every) | 0} of ${budget | 0} ms/s budget`, 'ok');
+  const cs = Math.floor(Math.random() * 2 ** 40) + 1;   // a session just for the measurement (separate from the game session)
+  await ch(PROG.new_game, { sess: cs, map: 1, skill: 3 }, { async_insert: 0 }); await ch(PROG.mon_init, { sess: cs }, { async_insert: 0 });
+  const ts = []; for (let i = 0; i < 3; i++) { const t0 = performance.now(); await ch(PROG.render + '\nFORMAT Null', { sess: cs, W: cfg.W, H: cfg.H }); ts.push(performance.now() - t0); }
+  const lat = pct(ts, .5);
+  cfg.inflight = Math.max(1, Math.min(6, Math.max(1, cores - 1), Math.ceil(35 * lat / 1000 * 1.25)));
+  log(`Frame query at ${cfg.W}×${cfg.H}: ${lat | 0} ms → ${cfg.inflight} requests in flight`, 'ok');
 }
 function initialConfig(cores) {
   cfg.inflight = Math.max(1, Math.min(4, cores - 1));            // leave one core for ticks
   cfg.tickEvery = cores >= 8 ? 2 : cores >= 4 ? 3 : 4;          // the render query interpolates movement between ticks (a tick query ≈ 80–100 ms on 2 cores)
-  cfg.level = cores <= 2 ? 2 : cores <= 4 ? 4 : cores <= 8 ? 5 : 6;
   cfg.inflight = Math.min(cfg.inflight, 6);
 }
 function control() {
@@ -393,54 +589,41 @@ function control() {
   const fps = st.frames.filter(t => now - t < 2000).length / 2, tps = st.ticks.filter(t => now - t < 2000).length / 2;
   st.fps = fps; st.tps = tps; st.fpsHist.push(fps); if (st.fpsHist.length > 120) st.fpsHist.shift();
   const r50 = pct(st.rlat, .5), r95 = pct(st.rlat, .95), t50 = pct(st.tlat, .5);
-  if (cfg.auto && !cfg.manual && running && st.frames.length > 20) {
-    const budget = 1000 / 35 * cfg.inflight;  // with N requests in flight a frame may take up to N/35 s and still give 35 fps
-    if (fps < 32.5) { st.badStreak++; st.okStreak = 0; } else if (fps >= 34.3) { st.okStreak++; st.badStreak = 0; } else { st.okStreak = 0; st.badStreak = 0; }
-    if (st.badStreak >= 2) {
-      st.badStreak = 0;
-      if (cfg.inflight < Math.min(6, Math.max(1, SYS.cores - 1)) && r50 > budget * 0.9 && (st.cpu ?? 1) < 0.8) { cfg.inflight++; log(`In-flight requests raised to ${cfg.inflight} (latency ${r50 | 0}ms)`); }
-      else if (cfg.tickEvery < 5) { cfg.tickEvery++; log(`Tick interval raised to ${cfg.tickEvery} tics (saves tick CPU, the view interpolates)`, 'warn'); }
-      else if (cfg.level > 0) { if (st.lastUpFrom === cfg.level - 1) st.upLockUntil = now + 30000; cfg.level--; log(`Quality lowered → ${lvlName(cfg.level)} (fps ${fps.toFixed(1)})`, 'warn'); }
-      resetWindow();
-    } else if (st.okStreak >= 3 && cfg.level < LEVELS.length - 1 && now > st.upLockUntil && r50 < budget * 0.6
-               && (cfg.model ? cfg.model.cost(cfg.level + 1, cfg.tickEvery) <= cfg.model.budget : (st.cpu ?? 1) < 0.65)) {
-      st.okStreak = 0; st.lastUpFrom = cfg.level; cfg.level++; log(`Quality raised → ${lvlName(cfg.level)}`, 'ok'); resetWindow();
-    }
-  }
   $('inf').value = cfg.inflight; syncSelectors();
   $('fps').textContent = fps.toFixed(1); $('fps').className = 'big ' + (fps >= 34 ? 'ok' : fps >= 25 ? 'warn' : 'bad');
   spark('sparkFps', st.fpsHist, 40, '#faff69', 35);
-  const [prog, W, H] = cur();
-  table('frameTbl', [['Resolution / mode', `${W}×${H} / ${prog === 'render' ? 'with sprites' : 'scene only'}`],
+  const [, W, H] = cur();
+  table('frameTbl', [['Resolution', `${W}×${H}`],
     ['Frame query latency p50 / p95', `${r50 | 0} / ${r95 | 0} ms`], ['In-flight requests (pipelining)', `${inflight} / ${cfg.inflight}`],
     ['Frame size', `${fmtB(st.frameBytes)} (${fmtN(st.pixRows)} rows)`], ['Tick calls/s · latency p50', `${tps.toFixed(1)} · ${t50 | 0} ms`],
     ['Movement-only tick share', `${Math.round(100 * st.lightTicks.reduce((a, b) => a + b, 0) / Math.max(1, st.lightTicks.length))}% (tick_move ≈ 1/3 the cost of tick)`],
     ['Game tick rate', `35 tics/s · tick query every ${cfg.tickEvery} tics (the render query interpolates in between)`],
     ['Combat ticks/s · latency p50', `${(st.combats.filter(t => now - t < 2000).length / 2).toFixed(1)} · ${pct(st.clat, .5) | 0} ms ${combatCalm ? '(calm: every 0.5 s)' : ''}`], ['Errors', st.errors, st.errors ? 'bad' : '']]);
   table('ctlTbl', [['Server cores / memory', `${SYS.cores} / ${fmtB(SYS.cgroup_mem > 0 && SYS.cgroup_mem < SYS.mem_total ? SYS.cgroup_mem : SYS.mem_total)}`],
-    ['Current setting', cfg.manual ? `manual: ${cfg.manual[1]}×${cfg.manual[2]} ${cfg.manual[0] === 'render' ? 'sprites' : 'scene only'}`
-                                : `auto ${cfg.level + 1} / ${LEVELS.length}: ${lvlName(cfg.level)}`],
-    ['Rules', 'fps<33 → in flight↑ → tick interval↑ → quality↓ / quality↑ when there is headroom'],
-    ['Start calibration', cfg.model ? 'start quality and in-flight count from query costs measured on this server' : 'core-count defaults']]);
+    ['Resolution', `${cfg.W}×${cfg.H} (set by hand; never lowered automatically)`]]);
 }
 function resetWindow() { st.frames = []; st.rlat = []; }
-function lvlName(i) { const [p, W, H] = LEVELS[i]; return `${W}×${H} ${p === 'render' ? 'sprites' : 'scene only'}`; }
-$('res').innerHTML = RES.map(([W, H]) => `<option value="${W}x${H}">${W}×${H}${W * H > 64000 ? ' (above original)' : ''}</option>`).join('');
-function syncSelectors() { const [p, W, H] = cur(); if (document.activeElement?.tagName === 'SELECT' || document.activeElement?.tagName === 'INPUT') return;
-  $('mode').value = p; $('res').value = `${W}x${H}`; $('cw').value = W; $('chh').value = H; }
-function setManual(p, W, H) {
+$('res').innerHTML = RES.map(([W, H]) => `<option value="${W}x${H}">${W}×${H}${W * H === 64000 ? ' (original)' : W * H > 64000 ? ' (above original)' : ''}</option>`).join('');
+function syncSelectors() { const [, W, H] = cur(); if (document.activeElement?.tagName === 'SELECT' || document.activeElement?.tagName === 'INPUT') return;
+  $('res').value = `${W}x${H}`; $('cw').value = W; $('chh').value = H; }
+function setManual(W, H) {
   W = Math.max(16, Math.min(1920, W | 0)); H = Math.max(10, Math.min(1200, H | 0));
-  cfg.manual = [p, W, H]; $('auto').checked = cfg.auto = false; resetWindow(); log(`Manual setting: ${W}×${H} ${p === 'render' ? 'with sprites' : 'scene only'}`);
+  cfg.W = W; cfg.H = H; resetWindow(); log(`Resolution: ${W}×${H}`);
+  try { localStorage.setItem('doomhouse.res', JSON.stringify([W, H])); } catch (e) {}
 }
-$('mode').onchange = () => { const [, W, H] = cur(); setManual($('mode').value, W, H); };
-$('res').onchange = () => { const [W, H] = $('res').value.split('x').map(Number); setManual($('mode').value, W, H); };
-$('applyRes').onclick = () => setManual($('mode').value, +$('cw').value, +$('chh').value);
+$('res').onchange = () => { const [W, H] = $('res').value.split('x').map(Number); setManual(W, H); };
+$('applyRes').onclick = () => setManual(+$('cw').value, +$('chh').value);
 $('inf').onchange = e => { cfg.inflight = +e.target.value; };
-$('auto').onchange = e => { cfg.auto = e.target.checked;
-  if (cfg.auto && cfg.manual) {   // restart from the auto level closest to the manual setting
-    const [p, W, H] = cfg.manual; let best = 0, bd = 1e18;
-    LEVELS.forEach(([lp, lw, lh], i) => { const d = Math.abs(lw * lh - W * H) + (lp === p ? 0 : 1e4); if (d < bd) { bd = d; best = i; } });
-    cfg.level = best; cfg.manual = null; resetWindow(); } };
+// the Sound checkbox silences everything (effects and music); audio also pauses while the tab is hidden or minimised
+$('snd').onchange = e => { soundOn = e.target.checked; if (AC) { if (soundOn && !document.hidden) AC.resume().catch(() => {}); else AC.suspend().catch(() => {}); } };
+document.addEventListener('visibilitychange', () => { if (!AC) return; if (document.hidden) AC.suspend().catch(() => {}); else if (soundOn) AC.resume().catch(() => {}); });
+$('sndTest').onclick = async () => {   // the button click itself unlocks audio; plays the pistol (or a beep if the effects are not loaded yet)
+  if (!AC) await initSound().catch(e => log('Sound unavailable: ' + e.message, 'warn')); if (!AC) return;
+  await AC.resume().catch(() => {}); sndStatus();
+  if (SFX.DSPISTOL) { const src = AC.createBufferSource(); src.buffer = SFX.DSPISTOL; src.connect(MASTER); src.start(); }
+  else { const o = AC.createOscillator(), g = AC.createGain(); o.frequency.value = 440; g.gain.value = 0.3; o.connect(g).connect(MASTER); o.start(); o.stop(AC.currentTime + 0.3); }
+  log(`Sound test: audio ${AC.state}, ${AC.sampleRate} Hz, ${Object.keys(SFX).length} effects`, AC.state === 'running' ? 'ok' : 'warn');
+};
 
 function spark(id, data, max, color, target) {
   const c = $(id), w = c.width = c.clientWidth, h = c.height = c.clientHeight, x = c.getContext('2d');
@@ -452,7 +635,8 @@ function spark(id, data, max, color, target) {
 // ───────────────────────── Start / end ─────────────────────────
 async function newGame(map) {
   sess = Math.floor(Math.random() * 2 ** 48) + 1; tickSeq = 0; lastState = null; quiet = false;
-  await ch(PROG.new_game, { sess, map }, { async_insert: 0 });
+  initSound().catch(e => log('Sound unavailable: ' + e.message, 'warn')); sndSeq = { c: -1, p: -1 };
+  await ch(PROG.new_game, { sess, map, skill: +$('skillSel').value || 3 }, { async_insert: 0 });
   await ch(PROG.mon_init, { sess }, { async_insert: 0 });     // 100 health · pistol · 50 bullets, this map's monsters
   curMap = map; combatCalm = false; lastCmsg = '';
   log(`New game: session ${sess}, ${MAPS.find(m => +m.map === map)?.name}`); resume();
@@ -464,19 +648,43 @@ function died() {
   $('mapPick').style.display = 'none'; $('startBtn').textContent = `Restart ${lastState.map_name}`; $('startBtn').style.display = '';
   $('startBtn').onclick = () => newGame(curMap).catch(e => log('Start error: ' + e.message, 'bad'));
 }
-function resume() { lastTickSent = performance.now(); running = true; $('ov').classList.add('hidden'); $('licBox').style.display = 'none'; resetWindow(); }
+function resume() { lastTickSent = performance.now(); running = true; $('ov').classList.add('hidden'); $('ov').classList.remove('screen-mode'); $('licBox').style.display = 'none'; resetWindow(); }
 // Exit: the tick query records exited (1 normal, 2 secret) → intermission → the next_level program builds the new state for the next map (original rules: M8 → next episode, secret level route)
-function finish(kind) {
+async function showScreen(prog, params) {   // draw a 320×200 WAD screen composed by ClickHouse onto the game canvas
+  const buf = await ch(PROG[prog] + '\nFORMAT RowBinary', params, { log_comment: 'doom_screen' }, true); draw(buf, 320, 200);
+}
+function screenButton(label, onclick) {
+  $('ov').classList.remove('hidden'); $('ov').classList.add('screen-mode'); $('mapPick').style.display = 'none'; $('licBox').style.display = 'none';
+  $('startBtn').textContent = label; $('startBtn').style.display = ''; $('startBtn').onclick = () => onclick().catch(e => log('Screen error: ' + e.message, 'bad'));
+}
+async function finish(kind) {
   running = false; const s = lastState, m = MAPS.find(x => x.name === s.map_name) || {};
   const nextId = kind === 2 ? +m.secret_map : +m.next_map, next = MAPS.find(x => +x.map === nextId);
-  $('ov').classList.remove('hidden'); $('ovtitle').textContent = `${s.map_name} finished${kind === 2 ? ' (secret exit!)' : ''}`;
-  $('ovmsg').innerHTML = `Game time ${(s.tick / 35).toFixed(1)} s · items ${s.items}/${s.items_total}<br>` +
-    (next ? `Next map: <b>${next.name}</b>` : '<b>You finished Freedoom: Phase 1!</b>') +
-    '<br><span class="muted">The exit and the next map were decided by ClickHouse queries too.</span>';
-  $('mapPick').style.display = next ? 'none' : '';
-  $('startBtn').textContent = next ? `Start ${next.name}` : 'Start over'; $('startBtn').style.display = '';
-  $('startBtn').onclick = () => (next ? ch(PROG.next_level, { sess }, { async_insert: 0 }).then(() => ch(PROG.mon_carry, { sess }, { async_insert: 0 })).then(() => { curMap = nextId; combatCalm = false; log(`Next map: ${next.name}`); lastState = null; quiet = false; resume(); })
-                                      : newGame(+$('mapSel').value)).catch(e => log('Start error: ' + e.message, 'bad'));
+  const ep = Math.floor((+s.map - 1) / 9) + 1, lastOfEpisode = (+s.map - 1) % 9 === 7;
+  log(`${s.title || s.map_name} finished${kind === 2 ? ' (secret exit)' : ''}: kills ${s.kills}/${s.monsters}, items ${s.items}/${s.items_total}, secrets ${s.secrets}/${s.secrets_total}`);
+  const goNext = async () => {
+    $('ov').classList.remove('screen-mode');
+    if (!next) { showTitle(); return; }
+    await ch(PROG.next_level, { sess }, { async_insert: 0 }); await ch(PROG.mon_carry, { sess }, { async_insert: 0 });
+    curMap = nextId; combatCalm = false; log(`Next map: ${next.title || next.name}`); lastState = null; quiet = false; sndSeq = { c: -1, p: -1 }; resume();
+  };
+  // Doom's flow: stats → (entering the next level | the episode's ending text, typed out, then its picture) → next level
+  playMusic('INTER').catch(() => {});
+  await showScreen('wi_stats', { sess, kills: s.kills, monsters: s.monsters, items: s.items, items_total: s.items_total, secrets: s.secrets, secrets_total: s.secrets_total });
+  screenButton('Continue', async () => {
+    if (!lastOfEpisode && next) { await showScreen('wi_enter', { sess, next: nextId }); screenButton(`Enter ${next.title || next.name}`, goNext); return; }
+    playMusic('VICTOR').catch(() => {});
+    const text = (await ch(`SELECT dictGet('doom.dict_dstr', 'text', 'E${ep}TEXT')`)).length;
+    let n = 0, skip = false; screenButton('Skip', async () => { skip = true; });
+    while (n < text && !skip) { await showScreen('finale_text', { e: ep, n }); n += 6; await new Promise(r => setTimeout(r, 120)); }   // ~3 tics per character
+    await showScreen('finale_text', { e: ep, n: 100000 });
+    screenButton('Continue', async () => { await showScreen('finale_pic', { e: ep }); screenButton(next ? `Go on to ${next.title || next.name}` : 'Back to the title', goNext); });
+  });
+}
+async function showTitle() {   // the title picture behind the start controls
+  try { await showScreen('title', {}); } catch (e) { log('Title error: ' + e.message, 'warn'); }
+  $('ov').classList.remove('hidden', 'screen-mode'); $('mapPick').style.display = ''; $('startBtn').textContent = 'Start game (then use the keyboard)'; $('startBtn').style.display = '';
+  $('startBtn').onclick = () => newGame(+$('mapSel').value).catch(e => log('Start error: ' + e.message, 'bad'));
 }
 $('licLink').onclick = async e => { e.preventDefault();
   try { const rows = jsonRows(await ch('SELECT component, license, text FROM doom.licenses ORDER BY ord FORMAT JSONEachRow'));
@@ -491,22 +699,28 @@ async function boot() {
     jsonRows(await ch('SELECT name, sql FROM doom.programs FORMAT JSONEachRow')).forEach(r => PROG[r.name] = r.sql);
     const pal = new Uint8Array(await ch(PROG.palette + '\nFORMAT RowBinary', {}, {}, true));
     for (let i = 0; i < 256; i++) PAL32[i] = 0xff000000 | (pal[i * 3 + 2] << 16) | (pal[i * 3 + 1] << 8) | pal[i * 3];
+    const pals = new Uint8Array(await ch(PROG.palettes + '\nFORMAT RowBinary', {}, {}, true));
+    PALS = Array.from({ length: 14 }, (_, p) => Uint32Array.from({ length: 256 }, (_, i) => 0xff000000 | (pals[(p * 256 + i) * 3 + 2] << 16) | (pals[(p * 256 + i) * 3 + 1] << 8) | pals[(p * 256 + i) * 3]));
+    PAL32 = PALS[0];
     [SYS] = jsonRows(await ch(PROG.sysinfo + '\nFORMAT JSONEachRow'));
     $('ovmsg').textContent = 'Loading Dictionaries (map grids and textures, about 0.5 GB) into memory… (a few seconds on the first run)';
     const tw = performance.now(); await ch(PROG.warmup); log(`Dictionaries ready in ${Math.round(performance.now() - tw)} ms`);
     SYS.cores = +SYS.cores; SYS.mem_total = +SYS.mem_total; SYS.cgroup_mem = +SYS.cgroup_mem;
     initialConfig(SYS.cores);
-    $('ovmsg').textContent = 'Choosing a quality that suits this server… (timing a few frame and tick queries, 1–2 s)';
+    $('ovmsg').textContent = 'Timing the frame query on this server… (1–2 s)';
     try { await calibrate(SYS.cores); } catch (e) { log('Hardware calibration failed, using core-count defaults: ' + e.message, 'warn'); }
     $('srv').textContent = `ClickHouse ${SYS.version} · ${SYS.host} · ${SYS.cores} cores · ${Object.keys(PROG).length} programs loaded (${fmtB(Object.values(PROG).join('').length)} of SQL)`;
-    log(`${SYS.cores} server cores → start setting: ${lvlName(cfg.level)}, ${cfg.inflight} in flight, tick every ${cfg.tickEvery} tics`);
-    $('srv').textContent += ` · start quality ${lvlName(cfg.level)}`;
+    log(`${SYS.cores} server cores → ${cfg.W}×${cfg.H}, ${cfg.inflight} in flight, tick every ${cfg.tickEvery} tics`);
+    $('srv').textContent += ` · ${cfg.W}×${cfg.H}`;
     MAPS = jsonRows(await ch(PROG.maps + '\nFORMAT JSONEachRow'));
-    $('mapSel').innerHTML = MAPS.map(m => `<option value="${m.map}">${m.name}</option>`).join('');
+    jsonRows(await ch("SELECT key, text FROM doom.dstrings WHERE key IN ('GGSAVED') FORMAT JSONEachRow")).forEach(r => DSTR[r.key] = r.text);
+    $('mapSel').innerHTML = MAPS.map(m => `<option value="${m.map}">${m.title || m.name}</option>`).join('');
     $('ovmsg').innerHTML = 'Controls: ↑↓ forward/back · ←→ turn · A/D strafe · Shift run · Space open doors/switches · Ctrl(F) fire · 1–8 weapons<br>' +
+      'Esc menu · Tab automap (+/− zoom) · F6 quicksave · F9 quickload<br>' +
       '<span class="muted">The game logic (movement, collision, doors, lifts, stairs, teleporters, keys, exits, shooting, monster AI, health) and every pixel on screen are computed by ClickHouse SQL.</span>';
     $('mapPick').style.display = '';
     $('startBtn').style.display = ''; $('startBtn').onclick = () => newGame(+$('mapSel').value).catch(e => log('Start error: ' + e.message, 'bad'));
+    showTitle();
   } catch (e) { $('ovmsg').textContent = 'Initialisation failed: ' + e.message; log(e.message, 'bad'); }
 }
 boot(); frameLoop(); tickLoop(); combatLoop();

@@ -59,7 +59,7 @@ GROUP BY map, sector;
 --   trig: W walk over / S switch (use) / D door (use, back sector) / G gunfire (until combat existed, also fired by 'use')
 --   once: single use or not, keyreq: 1 blue 2 yellow 4 red
 --   action: door_owc (open-wait-close) door_open door_close door_cwo (close-30 s-open)
---           lift lift_perp floor ceil crush stop_crush stop_perp stairs teleport exit exit_secret
+--           lift lift_perp floor ceil crush stop_crush stop_perp stairs teleport exit exit_secret light (target: max min 255 35)
 --   target (floor/ceiling target): lnf hnf hnf8 nnf lnc lnc8 p24 p32 p512 short floor floor8 hnc
 --   speed: Doom constants (doors 2/8, floors 1/4, lifts 4/8, crushers 1/2, stairs 0.25/4)
 DROP TABLE IF EXISTS special_def;
@@ -100,7 +100,11 @@ INSERT INTO special_def VALUES
  (141,'W',1,0,'crush','',1,0,0), (49,'S',1,0,'crush','',1,0,0), (57,'W',1,0,'stop_crush','',0,0,0), (74,'W',0,0,'stop_crush','',0,0,0),
  (8,'W',1,0,'stairs','',0.25,0,8), (7,'S',1,0,'stairs','',0.25,0,8), (100,'W',1,0,'stairs','',4,0,16), (127,'S',1,0,'stairs','',4,0,16),
  (39,'W',1,0,'teleport','',0,0,0), (97,'W',0,0,'teleport','',0,0,0),
- (11,'S',1,0,'exit','',0,0,0), (52,'W',1,0,'exit','',0,0,0), (51,'S',1,0,'exit_secret','',0,0,0), (124,'W',1,0,'exit_secret','',0,0,0);
+ (11,'S',1,0,'exit','',0,0,0), (52,'W',1,0,'exit','',0,0,0), (51,'S',1,0,'exit_secret','',0,0,0), (124,'W',1,0,'exit_secret','',0,0,0),
+ -- light changes of the tagged sectors (EV_LightTurnOn / EV_TurnTagLightsOff): brightest neighbour, 255, 35, darkest neighbour
+ (12,'W',1,0,'light','max',0,0,0), (80,'W',0,0,'light','max',0,0,0), (13,'W',1,0,'light','255',0,0,0), (81,'W',0,0,'light','255',0,0,0),
+ (138,'S',0,0,'light','255',0,0,0), (35,'W',1,0,'light','35',0,0,0), (79,'W',0,0,'light','35',0,0,0), (139,'S',0,0,'light','35',0,0,0),
+ (104,'W',1,0,'light','min',0,0,0);
 
 -- ── Movable sectors (= sectors targeted by some line special) → active number 1..N per map ──────
 -- Targets: the back sector for D types, otherwise sectors with the same tag. Stairs include the chained sectors.
@@ -109,6 +113,10 @@ CREATE TABLE trig_lines ENGINE = MergeTree ORDER BY (map, id) AS
 SELECT c.map AS map, c.id AS id, c.special AS special, c.tag AS tag, c.b_sector AS b_sector, c.f_sector AS f_sector,
        d.trig AS trig, d.once AS once, d.keyreq AS keyreq, d.action AS action, d.target AS target, d.speed AS speed, d.wait AS wait, d.step AS step
 FROM coll_lines c JOIN special_def d ON d.special = c.special;
+-- Boss deaths (Doom's A_BossDeath) as a synthetic walk-over line 65535 that the player tick fires when the combat tick reports it:
+--   E1M8 (map 8): all barons dead → tag 666 floors lower to the lowest neighbour. (E2M8/E3M8 end the level instead; that needs no line.)
+INSERT INTO trig_lines
+SELECT 8, 65535, 38, 666, 0, 0, d.trig, d.once, d.keyreq, d.action, d.target, d.speed, d.wait, d.step FROM special_def d WHERE d.special = 38;
 
 -- Stair chain: start sector (tag) → keep going to the back sector of a two-sided line whose front sector is the current one and whose floor flat matches (up to 64 steps)
 DROP TABLE IF EXISTS stair_next;
@@ -142,12 +150,29 @@ WHERE t.trig = 'D'
 UNION ALL
 SELECT t.map, t.id, t.special, t.action, t.target, t.speed, t.wait, t.step, s.sector, 1
 FROM trig_lines t JOIN sector_info s ON s.map = t.map AND s.tag = t.tag
-WHERE t.trig != 'D' AND t.tag != 0 AND t.action NOT IN ('stairs', 'teleport', 'exit', 'exit_secret')
+WHERE t.trig != 'D' AND t.tag != 0 AND t.action NOT IN ('stairs', 'teleport', 'exit', 'exit_secret', 'light')
 UNION ALL
 SELECT t.map, t.id, t.special, t.action, t.target, t.speed, t.wait, t.step, c.sector, c.n
 FROM trig_lines t JOIN sector_info s ON s.map = t.map AND s.tag = t.tag
 JOIN stair_chain c ON c.map = t.map AND c.start = s.sector
 WHERE t.action = 'stairs' AND t.tag != 0;
+
+-- Light-change lines → [(sector, new light)] for every sector with the line's tag
+DROP TABLE IF EXISTS light_acts;
+CREATE TABLE light_acts ENGINE = MergeTree ORDER BY (map, line) AS
+WITH nb AS (
+    SELECT map, s, max(nl) AS nmax, min(nl) AS nmin FROM (
+        SELECT l.map AS map, l.f_sector AS s, n.light AS nl FROM coll_lines l JOIN sectors n ON n.map = l.map AND n.id = l.b_sector WHERE l.two_sided
+        UNION ALL
+        SELECT l.map, l.b_sector, n.light FROM coll_lines l JOIN sectors n ON n.map = l.map AND n.id = l.f_sector WHERE l.two_sided)
+    GROUP BY map, s)
+SELECT t.map AS map, t.id AS line,
+       groupArray(CAST((x.id, toInt16(multiIf(t.target = '255', 255, t.target = '35', 35, t.target = 'max', greatest(ifNull(nb.nmax, x.light), 0),
+                                              least(ifNull(nb.nmin, x.light), x.light)))), 'Tuple(UInt16, Int16)')) AS lights
+FROM trig_lines t JOIN sectors x ON x.map = t.map AND x.tag = t.tag LEFT JOIN nb ON nb.map = x.map AND nb.s = x.id
+WHERE t.action = 'light' AND t.tag != 0
+GROUP BY t.map, t.id
+SETTINGS join_use_nulls = 1;
 
 -- Active sector numbers per map
 DROP TABLE IF EXISTS active_sectors;

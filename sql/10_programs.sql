@@ -20,11 +20,24 @@ SELECT session, toUInt8(M) AS map, tick, fx AS x, fy AS y, greatest(fl2[fsec + 1
        arrayMap(r -> r.3, res) AS mv2, arrayMap(r -> r.4, res) AS mp2,
        ninv AS inv, nused AS used, npicked AS picked, if(nmsg != '', nmsg, omsg) AS msg, if(nmsg != '', tick, omsg_tick) AS msg_tick, ext,
        -- may the next tick be the light tick_move: quiet cell (no walk line or item within 100) + no moving sector + not exiting
-       toUInt8(dictGetUInt8('doom.dict_fine', 'calm', (M * 16777216 + toUInt64(greatest(0, floor((fx - X0) / 16))) + toUInt64(greatest(0, floor((fy - Y0) / 16))) * NX)) = 1 AND arrayAll(r -> r.3.1 = 0, res) AND ex = 0) AS quiet
+       toUInt8(dictGetUInt8('doom.dict_fine', 'calm', (M * 16777216 + toUInt64(greatest(0, floor((fx - X0) / 16))) + toUInt64(greatest(0, floor((fy - Y0) / 16))) * NX)) = 1 AND arrayAll(r -> r.3.1 = 0, res) AND ex = 0) AS quiet,
+       nlt AS lt,
+       greatest(joinGet('doom.player_live', 'mdseen', session), arrayMax(arrayPushBack(arrayMap(l -> l.2, joinGet('doom.mon_live', 'mdoor', session)), toUInt64(0)))) AS mdseen,
+       nsw AS sw, joinGet('doom.player_live', 'skill', session) AS skill,
+       -- sound events (sequence = tick × 64 + n): this tick's switches/teleports/pickups plus doors, lifts and floors starting or stopping
+       arrayMap(sn -> arraySlice(arrayConcat(joinGet('doom.player_live', 'psnd', session), arrayMap((e, k) -> (tick * 64 + k, e.1, e.2, e.3), sn, arrayEnumerate(sn))), -24), [arrayConcat(pev, arrayFilter(e -> e.1 != '', arrayMap((r, m0, a) -> arrayMap(ph -> (multiIf(
+            r.4.10 IN (1, 2) AND ph IN (1, 3) AND ph != m0.1, if(if(ph = 1, r.4.3, r.4.5) > r.2, if(r.4.6 >= 8, 'DSBDOPN', 'DSDOROPN'), if(r.4.6 >= 8, 'DSBDCLS', 'DSDORCLS')),
+            r.4.10 = 3 AND ph IN (1, 3) AND ph != m0.1, 'DSPSTART', r.4.10 = 3 AND ph IN (0, 2) AND m0.1 IN (1, 3), 'DSPSTOP',
+            r.4.10 IN (4, 5) AND ph IN (1, 3) AND (ph != m0.1 OR intDiv(tick, 8) != intDiv(tick - dt, 8)), 'DSSTNMOV',
+            r.4.10 = 4 AND ph = 0 AND m0.1 IN (1, 3), 'DSPSTOP', ''),
+          dictGet('doom.dict_actxy', 'xy', M)[a].1, dictGet('doom.dict_actxy', 'xy', M)[a].2), [r.3.1])[1], res, mv, arrayEnumerate(res))))])[1] AS psnd,
+       -- sectors seen: everything visible (REJECT) from the sector the player is in
+       arrayMap((a, v) -> toUInt8(a OR v), if(length(joinGet('doom.player_live', 'seen', session)) = length(dictGet('doom.dict_vis', 'vis', M * 65536 + fsec)), joinGet('doom.player_live', 'seen', session), arrayMap(v -> toUInt8(0), dictGet('doom.dict_vis', 'vis', M * 65536 + fsec))), dictGet('doom.dict_vis', 'vis', M * 65536 + fsec)) AS seen,
+       ntfog AS tfog, toUInt8(cl2[fsec + 1] - fl2[fsec + 1] < 56) AS crush
 FROM (
   -- E) per active sector: fire (new action if stopped, manual doors toggle open↔closed, stop command) → move for dt tics → stop or reopen when blocked by something below → phase transition
   --    phase 0 stopped / 1 to target A / 2 waiting / 3 to target B / 4 repeat wait
-  SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, fx, fy, fa, fsec, fmx, fmy, ex, nused, npicked, ninv, nmsg,
+  SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, fx, fy, fa, fsec, fmx, fmy, ex, nused, npicked, ninv, nmsg, nlt, nsw, pev, ntfog,
     arrayMap((m, h, p, sec, f, c) -> arrayMap(m1 -> arrayMap(p1 -> arrayMap(hh -> arrayMap(sq -> (if(sq, f, hh.1), if(sq, c, hh.2),
             multiIf(sq AND p1.10 IN (1, 2), (toUInt8(1), toUInt16(0)), sq, m1,
                     m1.1 = 1 AND hh.1 = p1.2 AND hh.2 = p1.3, (toUInt8(if(p1.8 = 1, 2, 0)), p1.7),
@@ -39,13 +52,14 @@ FROM (
     if(dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((fx + fmx * 1.3333333333333333) - X0) / 16))) + toUInt64(greatest(0, floor(((fy + fmy * 1.3333333333333333) - Y0) / 16))) * NX)) = 1 AND dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((fx + fmx * 2.6666666666666665) - X0) / 16))) + toUInt64(greatest(0, floor(((fy + fmy * 2.6666666666666665) - Y0) / 16))) * NX)) = 1 AND dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((fx + fmx * 4) - X0) / 16))) + toUInt64(greatest(0, floor(((fy + fmy * 4) - Y0) / 16))) * NX)) = 1, 4., 0.) AS ext
   FROM (
     -- D2) assign fired actions to active sectors, teleport result, messages
-    SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, acts, arrayMap(a -> arrayFirstIndex(x -> x.1 = a, acts), arrayEnumerate(mv)) AS hv,
+    SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, acts, nlt, nsw, pev, arrayMap(a -> arrayFirstIndex(x -> x.1 = a, acts), arrayEnumerate(mv)) AS hv,
       arrayMap(s -> fl[s + 1], dictGet('doom.dict_map', 'actsec', M)) AS secf, arrayMap(s -> cl[s + 1], dictGet('doom.dict_map', 'actsec', M)) AS secc,
       if(ti > 0, dst.1, nx) AS fx, if(ti > 0, dst.2, ny) AS fy, if(ti > 0, dst.3, angle) AS fa, if(ti > 0, vt[ti].4.5, nsec) AS fsec,
+      if(ti > 0, [(nx, ny, fl[nsec + 1] + 0., toUInt8(3), now64(3)), (dst.1 + 20 * cos(dst.3), dst.2 + 20 * sin(dst.3), fl[vt[ti].4.5 + 1] + 0., toUInt8(3), now64(3))],
+         arrayFilter(e -> dateDiff('millisecond', e.5, now64(3)) < 1710, joinGet('doom.player_live', 'tfog', session))) AS ntfog,
       fl[fsec + 1] AS pfl, if(ti > 0, 0., momx) AS fmx, if(ti > 0, 0., momy) AS fmy, ex, nused, npicked, ninv,
-      multiIf(ex > ex0, 'Level complete!', dk != 0, multiIf(dk = 1, 'You need a blue key to activate this object', dk = 2, 'You need a yellow key to activate this object', dk = 4, 'You need a red key to activate this object', ''),
-              bitAnd(ninv, bitNot(inv)) = 1, 'Picked up a blue keycard.', bitAnd(ninv, bitNot(inv)) = 2, 'Picked up a yellow keycard.',
-              bitAnd(ninv, bitNot(inv)) = 4, 'Picked up a red keycard.', length(npicked) > length(picked), 'Picked up an item.', '') AS nmsg
+      multiIf(dk != 0, dkm,
+              length(npicked) > length(picked), dictGet('doom.dict_itemfx', 'msg', dictGet('doom.dict_thing', 'type', M * 65536 + npicked[-1])), '') AS nmsg
     FROM (
       -- D) trigger checks (type, single use, key) → action list, teleport, exit
       SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, nx, ny, nsec, momx, momy, angle, inv, picked, npicked, ninv, ex0,
@@ -54,19 +68,39 @@ FROM (
         arrayFlatten(arrayMap(t -> dictGet('doom.dict_trig', 'acts', M * 65536 + t.1), vt)) AS acts,
         arrayFirstIndex(t -> t.4.4 = 1, vt) AS ti,
         dictGet('doom.dict_trig', ('dx', 'dy', 'da'), M * 65536 + vt[ti].1) AS dst,
-        if(ex0 > 0, ex0, arrayMax(arrayPushBack(arrayMap(t -> if(t.4.4 IN (2, 3), t.4.4 - 1, 0), vt), 0))) AS ex,
+        if(ex0 > 0, ex0, greatest(if(joinGet('doom.mon_live', 'boss', session) = 2, 1, 0), arrayMax(arrayPushBack(arrayMap(t -> if(t.4.4 IN (2, 3), t.4.4 - 1, 0), vt), 0)))) AS ex,
         arrayConcat(used, arrayMap(t -> t.1, arrayFilter(t -> t.4.2 = 1, vt))) AS nused,
-        arrayMap(u -> if(u.2 = 0 AND u.4.1 != 1 AND u.4.3 != 0 AND bitAnd(ninv, u.4.3) = 0, u.4.3, 0), [tli[1]])[1] AS dk
+        -- sounds: switches (exit switches have their own), teleports, pickups (weapons / powerups / the rest)
+        arrayConcat(arrayMap(t -> (if(t.4.4 IN (2, 3), 'DSSWTCHX', 'DSSWTCHN'), nx, ny), arrayFilter(t -> t.4.1 IN (2, 4), vt)),
+                    if(ti > 0, [('DSTELEPT', nx, ny)], []),
+                    arrayMap(id -> (multiIf(dictGet('doom.dict_thing', 'type', M * 65536 + id) AS ty IN (2001, 2002, 2003, 2004, 2005, 2006), 'DSWPNUP',
+                                            ty IN (2013, 2022, 2023, 2024, 2025, 2026, 2045), 'DSGETPOW', 'DSITEMUP'), nx, ny), arraySlice(npicked, length(picked) + 1))) AS pev,
+        -- switches used (S and G lines): (line, tick, single use); repeatable ones are dropped once their 35 tics are over
+        arrayConcat(arrayFilter(w -> (w.3 = 1 OR tick - w.2 < 35) AND NOT has(arrayMap(t -> t.1, vt), w.1), joinGet('doom.player_live', 'sw', session)),
+                    arrayMap(t -> (toUInt32(t.1), toUInt64(tick), toUInt8(t.4.2)), arrayFilter(t -> t.4.1 IN (2, 4), vt))) AS nsw,
+        -- light-change lines: (sector, new light) for the tagged sectors, newest wins
+        arrayMap(nl -> arrayConcat(arrayFilter(o -> NOT has(arrayMap(n -> n.1, nl), o.1), joinGet('doom.player_live', 'lt', session)), nl), [arrayFlatten(arrayMap(t -> dictGet('doom.dict_trig', 'lights', M * 65536 + t.1), vt))])[1] AS nlt,
+        arrayMap(u -> if(u.2 = 0 AND u.4.1 != 1 AND u.4.3 != 0 AND bitAnd(ninv, u.4.3) = 0, u.4.3, 0), [tli[1]])[1] AS dk,
+        -- the key message (Freedoom's PD_* strings: …K for doors, …O for switches)
+        arrayMap(u -> dictGet('doom.dict_dstr', 'text', 'PD_' || multiIf(dk = 1, 'BLUE', dk = 2, 'YELLOW', 'RED') || if(u.4.1 = 3, 'K', 'O')), [tli[1]])[1] AS dkm
       FROM (
         -- C) exact sector of the new position (which side of the nearest line; cells without lines use the cell sector), item pickup (box of radius 16+20) → keys,
         --    trigger candidates (line, walk?, crossed front→back?, definition): the use target (precomputed 8-unit cells × 64 directions) first, then crossed walk lines
         SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, okeys, fl, cl, mv, mp, omsg, omsg_tick, nx, ny, momx, momy, angle, inv, used, picked, ex0,
           arrayMap(cell -> if(empty(cell.2), cell.1, toUInt64(arraySort(arrayMap(l -> (arrayMin(t -> pow(nx - l.1 - t * l.3, 2) + pow(ny - l.2 - t * l.4, 2), [greatest(0, least(1, ((nx - l.1) * l.3 + (ny - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]), if(l.3 * (ny - l.2) - l.4 * (nx - l.1) < 0, l.6, l.7)), cell.2))[1].2 - 1)), [dictGet('doom.dict_fine', ('sector', 'lines'), (M * 16777216 + toUInt64(greatest(0, floor((nx - X0) / 16))) + toUInt64(greatest(0, floor((ny - Y0) / 16))) * NX))])[1] AS nsec,
-          arrayFilter(it -> abs(it.2 - nx) < 36 AND abs(it.3 - ny) < 36 AND NOT has(picked, it.1), dictGet('doom.dict_map', 'items', M)) AS got,
+          arrayFilter(it -> abs(it.2 - nx) < 36 AND abs(it.3 - ny) < 36 AND NOT has(picked, it.1)
+                            AND bitAnd(it.5, multiIf(joinGet('doom.player_live', 'skill', session) <= 2, 1, joinGet('doom.player_live', 'skill', session) = 3, 2, 4)) != 0,
+                      dictGet('doom.dict_map', 'items', M)) AS got,
           arrayConcat(picked, arrayMap(it -> it.1, got)) AS npicked,
           toUInt8(bitOr(inv, arrayFold((acc, it) -> bitOr(acc, it.4), got, toUInt8(0)))) AS ninv,
           arrayMap(t -> (t.1, t.2, t.3, dictGet('doom.dict_trig', ('trig', 'once', 'keyreq', 'special_kind', 'dsec'), M * 65536 + t.1)),
             arrayConcat(
+              -- lines monsters used (doors only while stopped/closed — Doom: bad guys never close doors), and the E1M8 boss line once
+              arrayMap(l -> (l.1, toUInt8(dictGet('doom.dict_trig', 'trig', M * 65536 + l.1) = 1), true),
+                       arrayFilter(l -> l.2 > joinGet('doom.player_live', 'mdseen', session)
+                                        AND (dictGet('doom.dict_trig', 'trig', M * 65536 + l.1) = 1 OR mv[dictGet('doom.dict_trig', 'acts', M * 65536 + l.1)[1].1].1 = 0),
+                                   joinGet('doom.mon_live', 'mdoor', session))),
+              if(joinGet('doom.mon_live', 'boss', session) = 1 AND NOT has(used, 65535), [(toUInt32(65535), toUInt8(1), true)], []),
               arrayMap(ul -> if(ul != 4294967295, [(ul, toUInt8(0), true)], []), [if(use_edge, dictGetUInt32('doom.dict_use', 'line', (M * 16777216 + toUInt64(greatest(0, floor((nx - X0) / 8))) + toUInt64(greatest(0, floor((ny - Y0) / 8))) * NX8) * 64 + toUInt64(positiveModulo(toInt64(round(angle / (2 * pi()) * 64)), 64))), 4294967295)])[1],
               arrayMap(w -> (w.1, toUInt8(1), (w.4 * (oy - w.3) - w.5 * (ox - w.2)) < 0), arrayFilter(w -> (((w.4 * (oy - w.3) - w.5 * (ox - w.2)) < 0) != ((w.4 * (ny - w.3) - w.5 * (nx - w.2)) < 0) AND (((nx - ox) * (w.3 - oy) - (ny - oy) * (w.2 - ox)) < 0) != (((nx - ox) * (w.3 + w.5 - oy) - (ny - oy) * (w.2 + w.4 - ox)) < 0)),
                 arrayDistinct(arrayConcat(dictGet('doom.dict_fine', 'walk', (M * 16777216 + toUInt64(greatest(0, floor((ox - X0) / 16))) + toUInt64(greatest(0, floor((oy - Y0) / 16))) * NX)),
@@ -138,7 +172,13 @@ SELECT session, toUInt8(M) AS map, tick, nx AS x, ny AS y, greatest(fl[nsec + 1]
        joinGet('doom.player_live', 'used', session) AS used, joinGet('doom.player_live', 'picked', session) AS picked,
        joinGet('doom.player_live', 'msg', session) AS msg, joinGet('doom.player_live', 'msg_tick', session) AS msg_tick,
        if(dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((nx + momx * 1.3333333333333333) - X0) / 16))) + toUInt64(greatest(0, floor(((ny + momy * 1.3333333333333333) - Y0) / 16))) * NX)) = 1 AND dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((nx + momx * 2.6666666666666665) - X0) / 16))) + toUInt64(greatest(0, floor(((ny + momy * 2.6666666666666665) - Y0) / 16))) * NX)) = 1 AND dictGetUInt8('doom.dict_fine', 'open', (M * 16777216 + toUInt64(greatest(0, floor(((nx + momx * 4) - X0) / 16))) + toUInt64(greatest(0, floor(((ny + momy * 4) - Y0) / 16))) * NX)) = 1, 4., 0.) AS ext,
-       dictGetUInt8('doom.dict_fine', 'calm', (M * 16777216 + toUInt64(greatest(0, floor((nx - X0) / 16))) + toUInt64(greatest(0, floor((ny - Y0) / 16))) * NX)) AS quiet
+       toUInt8(dictGetUInt8('doom.dict_fine', 'calm', (M * 16777216 + toUInt64(greatest(0, floor((nx - X0) / 16))) + toUInt64(greatest(0, floor((ny - Y0) / 16))) * NX)) = 1
+               AND NOT arrayExists(l -> l.2 > joinGet('doom.player_live', 'mdseen', session), joinGet('doom.mon_live', 'mdoor', session))) AS quiet,
+       joinGet('doom.player_live', 'lt', session) AS lt, joinGet('doom.player_live', 'mdseen', session) AS mdseen, joinGet('doom.player_live', 'sw', session) AS sw,
+       joinGet('doom.player_live', 'skill', session) AS skill, joinGet('doom.player_live', 'psnd', session) AS psnd,
+       arrayMap((a, v) -> toUInt8(a OR v), if(length(joinGet('doom.player_live', 'seen', session)) = length(dictGet('doom.dict_vis', 'vis', M * 65536 + nsec)), joinGet('doom.player_live', 'seen', session), arrayMap(v -> toUInt8(0), dictGet('doom.dict_vis', 'vis', M * 65536 + nsec))), dictGet('doom.dict_vis', 'vis', M * 65536 + nsec)) AS seen,
+       arrayFilter(e -> dateDiff('millisecond', e.5, now64(3)) < 1710, joinGet('doom.player_live', 'tfog', session)) AS tfog,
+       toUInt8(cl[nsec + 1] - fl[nsec + 1] < 56) AS crush
 FROM (
   SELECT session, keys, dt, dtf, M, X0, Y0, NX, tick, ox, oy, oz, okeys, ex0, fl, cl, angle, nx, ny, momx, momy,
     arrayMap(cell -> if(empty(cell.2), cell.1, toUInt64(arraySort(arrayMap(l -> (arrayMin(t -> pow(nx - l.1 - t * l.3, 2) + pow(ny - l.2 - t * l.4, 2), [greatest(0, least(1, ((nx - l.1) * l.3 + (ny - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]), if(l.3 * (ny - l.2) - l.4 * (nx - l.1) < 0, l.6, l.7)), cell.2))[1].2 - 1)), [dictGet('doom.dict_fine', ('sector', 'lines'), (M * 16777216 + toUInt64(greatest(0, floor((nx - X0) / 16))) + toUInt64(greatest(0, floor((ny - Y0) / 16))) * NX))])[1] AS nsec
@@ -202,79 +242,184 @@ INSERT INTO programs SELECT 'tick_combat', $doomsql$-- Combat tick (doom.program
 --         (idle → wakes when in sight within 1500 or gunfire within 1200 → chase (wall sliding) → attack windup → attack (distance-based hit chance) / pain / dead)
 --       → D damage to the player (armor absorbs 1/3), kill count, death
 -- Random numbers are cityHash64(session, combat tick, monster, purpose), so the same inputs give the same results.
+-- One call covers dt tics, simulated tic by tic like Doom's thinkers (arrayFold): the weapon's firing sequence and every monster's state machine step once per tic,
+-- missiles sweep their whole path for continuous collision. So the result does not depend on how the tics are split into calls.
 INSERT INTO doom.mon_live
 SELECT session, toUInt8(M) AS map, mtick, arrayMap(r -> r.1, res) AS hp, arrayMap(r -> r.2, res) AS mx, arrayMap(r -> r.3, res) AS my,
        arrayMap(r -> r.4, res) AS msec, arrayMap(r -> r.5, res) AS ms, arrayMap(r -> r.6, res) AS mt,
        toInt16(if(dead0 = 1, health1, health1 - dmg_in + absorb)) AS health, toInt16(armor1 - absorb) AS armor, ammo2 AS ammo, weapons1 AS weapons,
-       wcur1 AS wcur, wcd2 AS wcd, pseen2 AS pseen, toUInt16(kills + arrayCount(r -> r.8 = 1, res)) AS kills,
+       wcur1 AS wcur, wcd2 AS wcd, pseen2 AS pseen, toUInt16(kills + arrayCount((r, t) -> r.8 = 1 AND t != 2035, res, types)) AS kills,
        toUInt8(dead0 = 1 OR health1 - dmg_in + absorb <= 0) AS dead, fire_ts2 AS fire_ts, if(dmg_in > 0, now64(3), hurt_ts) AS hurt_ts,
-       toUInt8(NOT arrayExists(r -> r.5 IN (1, 2, 3), res) AND NOT fired AND NOT arrayExists(d -> abs(d.1 - px) < 160 AND abs(d.2 - py) < 160, dkeep)) AS calm,
-       if(dead0 = 0 AND health1 - dmg_in + absorb <= 0, 'You died.', cmsg1) AS cmsg, fx2 AS fx,
+       toUInt8(NOT arrayExists(r -> r.5 IN (1, 2, 3) OR r.8 = 1, res) AND NOT fired AND wcd2 = 0 AND NOT arrayExists(d -> abs(d.1 - px) < 160 AND abs(d.2 - py) < 160, dkeep)
+               AND NOT arrayExists(r -> r.8 IN (0, 2) AND r.13 = 0, mo.1)) AS calm,
+       cmsg1 AS cmsg,
+       -- hit effects, plus teleport fog where a Nightmare monster respawns
+       arraySlice(arrayConcat(fx2, arrayMap(r -> (r.2, r.3, fl[r.4 + 1] + 0., toUInt8(3), now64(3)), arrayFilter((r, s0) -> s0 = 4 AND r.5 = 0, res, ms))), -8) AS fx,
        -- like the original, zombiemen (3004) killed this tick drop a clip and shotgun guys (9) a shotgun where they fell (last 64 kept)
-       arraySlice(arrayConcat(dkeep, arrayFilter(d -> d.4 > 0, arrayMap((r, t) -> (r.2, r.3, r.4, toUInt8(multiIf(r.8 = 1 AND t = 3004, 1, r.8 = 1 AND t = 9, 2, 0))), res, types))), -64) AS drops
+       arraySlice(arrayConcat(dkeep, arrayFilter(d -> d.4 > 0, arrayMap((r, t) -> (r.2, r.3, r.4, toUInt8(multiIf(r.8 = 1 AND t = 3004, 1, r.8 = 1 AND t = 9, 2, 0))), res, types))), -64) AS drops,
+       -- missiles: survivors of this tick, then new ones — the player's rocket/plasma/BFG, monster fireballs/rockets aimed at the player, barrels that died (explode next tick)
+       arraySlice(arrayConcat(
+         arrayMap(r -> (r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9), arrayFilter(r -> r.13 = 0, mo.1)),
+         if(fired AND wcur1 IN (5, 6, 7), arrayMap(j -> (px, py, pz + 32., cos(pa) * [10., 10., 15., 20., 25., 25., 0.][wcur1 - 1], sin(pa) * [10., 10., 15., 20., 25., 25., 0.][wcur1 - 1], toUInt8(wcur1 - 1), toUInt16(0), toUInt8(0), now64(3)), range(nshot)), CAST([], 'Array(Tuple(Float64, Float64, Float64, Float64, Float64, UInt8, UInt16, UInt8, DateTime64(3)))')),
+         arrayFilter(m -> m.6 > 0, arrayMap((r, t, i) -> arrayMap(mk -> if(r.9 = 1 OR (r.8 = 1 AND t = 2035), (r.2, r.3, fl[r.4 + 1] + if(mk = 7, 16., 32.), if(mk = 7, 0., cos(atan2(r.15 - r.3, r.14 - r.2) + if(pw1[3] > mtick AND r.10 = 0, ((cityHash64(session, mtick, i, 12) % 65536) / 65536 - (cityHash64(session, mtick, i, 13) % 65536) / 65536) * 0.39, 0)) * if(skill = 5 AND mk <= 3, 20., [10., 10., 15., 20., 25., 25., 0.][mk])), if(mk = 7, 0., sin(atan2(r.15 - r.3, r.14 - r.2) + if(pw1[3] > mtick AND r.10 = 0, ((cityHash64(session, mtick, i, 12) % 65536) / 65536 - (cityHash64(session, mtick, i, 13) % 65536) / 65536) * 0.39, 0)) * if(skill = 5 AND mk <= 3, 20., [10., 10., 15., 20., 25., 25., 0.][mk])), mk, toUInt16(i), toUInt8(if(mk = 7, 2, 0)), now64(3)), (0., 0., 0., 0., 0., toUInt8(0), toUInt16(0), toUInt8(0), now64(3))), [toUInt8(multiIf(t = 2035, 7, t = 3001, 1, t = 3005, 2, t = 3003, 3, 4))])[1], res, types, arrayEnumerate(res)))), -32) AS mis,
+       pw1 AS pw, sec1 AS secrets,
+       arrayMap(r -> r.10, res) AS mtg,
+       arrayFilter(p -> p.1 > 0, arrayMap((r, i) -> (r.11, toUInt16(i), r.12), res, arrayEnumerate(res))) AS mpd,
+       arraySlice(arrayConcat(mdoor0, arrayMap(r -> (r.13, mtick), arrayFilter(r -> r.13 > 0, res))), -16) AS mdoor,
+       -- boss deaths (A_BossDeath): E1M8 all barons → line 65535; E2M8 cyberdemon / E3M8 spider mastermind → end of level
+       toUInt8(greatest(boss0, multiIf(M = 8 AND NOT arrayExists((r, t) -> t = 3003 AND r.5 NOT IN (4, 5), res, types) AND has(types, 3003), 1,
+                                      M = 17 AND NOT arrayExists((r, t) -> t = 16 AND r.5 NOT IN (4, 5), res, types) AND has(types, 16), 2,
+                                      M = 26 AND NOT arrayExists((r, t) -> t = 7 AND r.5 NOT IN (4, 5), res, types) AND has(types, 7), 2, 0))) AS boss,
+       -- sound events of this batch, each with the tic it happened on (sequence = that tic × 64 + n), appended to the recent list.
+       -- The page plays the new ones spaced out by their tics (35 per second), so their rhythm does not depend on how often this query runs.
+       arrayMap(sn -> arraySlice(arrayConcat(snd0, arrayMap((e, k) -> (toUInt64(greatest(0, toInt64(mtick) - dt + 1 + e.4)) * 64 + k, e.1, e.2, e.3), sn, arrayEnumerate(sn))), -24), [arrayFilter(e -> e.1 != '', arrayConcat(
+         -- the player's weapon (the fist and the saw only make their hit sound when they connect)
+         --   one per shot, at the tic it went off (shots are 'cool' tics apart, the last one at tic wlast)
+         if(fired AND NOT (wcur1 = 1 AND tgt = 0), arrayMap(j -> (['DSPUNCH', 'DSPISTOL', 'DSSHOTGN', 'DSPISTOL', 'DSRLAUNC', 'DSPLASMA', 'DSBFG', if(tgt > 0, 'DSSAWHIT', 'DSSAWFUL')][wcur1], px, py,
+                                                                   toInt32(greatest(0, wlast - (toInt32(nshot) - 1 - toInt32(j)) * wcool))), range(nshot)), []),
+         -- monsters: death > pain > attack > sight (one sound each)
+         arrayMap((r, t, s0, i) -> arrayMap(ev -> (if(ev < 0, '', arrayElement(dictGet('doom.dict_msnd', 'names', toUInt64(t) * 8 + ev) AS ns,
+                                                           1 + toUInt32((cityHash64(session, mtick, i, 16) % 65536) / 65536 * length(ns)))), r.2, r.3, toInt32(dt - 1)),
+                                             [multiIf(r.8 = 1, 4, r.5 = 3 AND s0 != 3, 3, r.16 > 0, r.16, s0 = 0 AND r.5 = 1, 0, -1)])[1], res, types, ms, arrayEnumerate(res)),
+         -- missile explosions (barrels sound through their death)
+         arrayMap(r -> (multiIf(r.6 = 4, 'DSBAREXP', r.6 = 6, 'DSRXPLOD', r.6 = 7, '', 'DSFIRXPL'), r.1, r.2, toInt32(dt - 1)), arrayFilter(r -> r.12 = 1, mo.1)),
+         -- the player: death or pain; dropped items picked up
+         multiIf(dead0 = 0 AND health1 - dmg_in + absorb <= 0, [('DSPLDETH', px, py, toInt32(dt - 1))], dmg_in > 0 AND dead0 = 0, [('DSPLPAIN', px, py, toInt32(dt - 1))], []),
+         if(cmsg1 != '', [(if(cmsg1 = dictGet('doom.dict_itemfx', 'msg', toUInt64(2001)), 'DSWPNUP', 'DSITEMUP'), px, py, toInt32(0))], [])))])[1] AS snd
 FROM (
-  SELECT session, dt, M, X0, Y0, NX, px, py, pa, fl, cl, mtick, fired, tgt, types, hp2, mx, my, msec, ms, mt, dist, los, health1, armor1, ammo2, weapons1, wcur1, wcd2, kills, dead0, fire_ts2, hurt_ts, cmsg1, pseen2, fx2, dkeep, res, arraySum(arrayMap(r -> r.7, res)) AS dmg_in, least(armor1, intDiv(dmg_in, 3)) AS absorb
+  SELECT session, dt, M, X0, Y0, NX, px, py, pz, pa, fl, cl, mtick, fired, nshot, wlast, wcool, tgt, types, hp2, mx, my, msec, ms, mt, dist, los, health1, armor1, ammo2, weapons1, wcur1, wcd2, kills, dead0, fire_ts2, hurt_ts, cmsg1, pseen2, fx2, dkeep, mo, pw1, sec1, fdmg, mtg0, pd, mdoor0, boss0, rads, skill, snd0, res, if(pw1[1] > mtick, 0, intDiv(arraySum(arrayMap(r -> r.7, res)) + mo.3 + fdmg, if(skill = 1, 2, 1))) AS dmg_in, least(armor1, intDiv(dmg_in, 3)) AS absorb   -- skill 1 halves damage
   FROM (
     -- C) state machine per monster (tuple: health, x, y, sector, state, timer, damage dealt this tick, died this tick)
-    SELECT session, dt, M, X0, Y0, NX, px, py, pa, fl, cl, mtick, fired, tgt, types, hp2, mx, my, msec, ms, mt, dist, los, health1, armor1, ammo2, weapons1, wcur1, wcd2, kills, dead0, fire_ts2, hurt_ts, cmsg1, pseen2, fx2, dkeep,
-      arrayMap((i, t, h, x, y, sec, s, tm, d, L) -> arrayMap(md -> arrayMap(s1 -> arrayMap(tm1 -> arrayMap(mv -> arrayMap(atk_go -> arrayMap(shoot -> arrayMap(dmg -> CAST((h, mv.1, mv.2,
-                   toUInt32(if(mv.1 = x AND mv.2 = y, sec, if(dictGet('doom.dict_fine', 'sector', (M * 16777216 + toUInt64(greatest(0, floor((mv.1 - X0) / 16))) + toUInt64(greatest(0, floor((mv.2 - Y0) / 16))) * NX)) = 65535, sec,
-                                                              dictGet('doom.dict_fine', 'sector', (M * 16777216 + toUInt64(greatest(0, floor((mv.1 - X0) / 16))) + toUInt64(greatest(0, floor((mv.2 - Y0) / 16))) * NX))))),
-                   toUInt8(multiIf(atk_go, 2, shoot, 1, s1 = 3 AND tm1 <= 0, 1, s1)),
-                   toInt16(multiIf(atk_go, md.8, shoot, md.9, s1 = 3 AND tm1 <= 0, 0, greatest(-100, tm1))),
-                   dmg, toUInt8(s != 4 AND s1 = 4)), 'Tuple(Int32, Float64, Float64, UInt32, UInt8, Int16, Int32, UInt8)'), [if(shoot AND L, toInt32(arraySum(arrayMap(k -> if(multiIf(md.4 = 2, true,
-                              md.4 = 1, (cityHash64(session, mtick, i * 8 + k, 5) % 65536) / 65536 < 1 - pow(1 - least(1, atan(16 / greatest(d, 1)) / (2 * pi()) * 4096 / 256), 2),
-                              (cityHash64(session, mtick, i, 3) % 65536) / 65536 < greatest(0.25, least(0.85, 1 - d / 1600))), md.5 + (cityHash64(session, mtick, i * 8 + k, 4) % 65536) / 65536 * (md.6 - md.5), 0), range(md.7)))), 0)])[1], [s1 = 2 AND tm1 <= 0])[1], [s1 = 1 AND tm1 <= 0 AND L AND (md.4 != 2 OR d < md.1 + 50)
-                         AND (cityHash64(session, mtick, i, 2) % 65536) / 65536 < 0.07 * dt * if(md.4 = 2, 1, (256 - least(200, greatest(0, d - 64 - if(md.4 = 1, 128, 0)) / if(t IN (7, 16), 2, 1))) / 256)])[1], [if(s1 = 1 AND d > md.1 + 30,
-                 arrayMap(st -> arrayFirst(c -> NOT arrayExists(l -> arrayMin(t -> pow(c.1 - l.1 - t * l.3, 2) + pow(c.2 - l.2 - t * l.4, 2), [greatest(0, least(1, ((c.1 - l.1) * l.3 + (c.2 - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]) < least(pow(least(md.1, 24), 2), arrayMin(t -> pow(x - l.1 - t * l.3, 2) + pow(y - l.2 - t * l.4, 2), [greatest(0, least(1, ((x - l.1) * l.3 + (y - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]) - 0.01) AND (l.5 = 1 OR (md.10 = 0 AND (least(cl[l.6], cl[l.7]) - greatest(fl[l.6], fl[l.7]) < 56 OR greatest(fl[l.6], fl[l.7]) - fl[sec + 1] > 24))), dictGet('doom.dict_fine', 'lines', (M * 16777216 + toUInt64(greatest(0, floor((c.1 - X0) / 16))) + toUInt64(greatest(0, floor((c.2 - Y0) / 16))) * NX))),
-                     [(x + (px - x) / d * st, y + (py - y) / d * st), (x + (px - x) / d * st, y), (x, y + (py - y) / d * st), (x, y)]),
-                   [md.2 * dt])[1], (x, y))])[1], [if(s1 != s, multiIf(s1 = 3, 8, s1 = 1, 15, 0), tm - dt)])[1], [multiIf(s = 4, 4, h <= 0, 4, i = tgt AND (cityHash64(session, mtick, i, 1) % 65536) / 65536 * 256 < md.3, 3,
-                        s = 0 AND ((L AND d < 1500) OR (fired AND d < 1200) OR i = tgt), 1, s)])[1], [dictGet('doom.dict_mtype', ('radius', 'speed', 'pain', 'atk', 'dmin', 'dmax', 'pellets', 'windup', 'cool', 'fly'), t)])[1], arrayEnumerate(types), types, hp2, mx, my, msec, ms, mt, dist, los) AS res
+    SELECT session, dt, M, X0, Y0, NX, px, py, pz, pa, fl, cl, mtick, fired, nshot, wlast, wcool, tgt, types, hp2, mx, my, msec, ms, mt, dist, los, health1, armor1, ammo2, weapons1, wcur1, wcd2, kills, dead0, fire_ts2, hurt_ts, cmsg1, pseen2, fx2, dkeep, mo, pw1, sec1, fdmg, mtg0, pd, mdoor0, boss0, rads, skill, snd0,
+      -- one step per tic (Doom runs every thinker every tic): the tuple carries position, state and timer from tic to tic; damage dealt, deaths,
+      -- missile launches and used lines accumulate over the batch. Other monsters and the player are taken at the start of the batch.
+      arrayMap((i, t, hI, xI, yI, secI, sI, tmI, dI, L, hmI, ang, amb, tgI, atkI) ->
+        arrayFold((acc, tk) -> arrayMap(r -> CAST((r.1, r.2, r.3, r.4, r.5, r.6, acc.7 + r.7, greatest(acc.8, r.8), greatest(acc.9, r.9), r.10, if(r.11 > 0, r.11, acc.11), acc.12 + r.12, greatest(acc.13, r.13), if(r.9 = 1, r.14, acc.14), if(r.9 = 1, r.15, acc.15), greatest(acc.16, r.16)), 'Tuple(Int32, Float64, Float64, UInt32, UInt8, Int16, Int32, UInt8, UInt8, UInt16, UInt16, Int32, UInt32, Float64, Float64, UInt8)'), [arrayMap((h, x, y, sec, s, tm, d, hm, atk, tg0) -> arrayMap(md -> arrayMap(tg -> arrayMap(tp -> arrayMap(dT -> arrayMap(LT -> arrayMap(s1 -> arrayMap(tm1 -> arrayMap(atk_go -> arrayMap(shoot -> arrayMap(mv0 -> arrayMap(mv -> arrayMap(use -> arrayMap(blk -> arrayMap(dmg -> CAST((if(s = 4 AND s1 = 0, dictGetInt32('doom.dict_mtype', 'hp', t), h),
+                       if(s = 4 AND s1 = 0, dictGet('doom.dict_mon', 'xs', M)[i], mv.1), if(s = 4 AND s1 = 0, dictGet('doom.dict_mon', 'ys', M)[i], mv.2),
+                       toUInt32(multiIf(s = 4 AND s1 = 0, dictGet('doom.dict_mon', 'secs', M)[i], mv.1 = x AND mv.2 = y, sec, if(dictGet('doom.dict_fine', 'sector', (M * 16777216 + toUInt64(greatest(0, floor((mv.1 - X0) / 16))) + toUInt64(greatest(0, floor((mv.2 - Y0) / 16))) * NX)) = 65535, sec,
+                                                                  dictGet('doom.dict_fine', 'sector', (M * 16777216 + toUInt64(greatest(0, floor((mv.1 - X0) / 16))) + toUInt64(greatest(0, floor((mv.2 - Y0) / 16))) * NX))))),
+                       toUInt8(multiIf(atk_go, 2, shoot, 1, s1 = 3 AND tm1 <= 0, 1, s1)),
+                       toInt16(multiIf(atk_go, intDiv(md.8, if(skill = 5, 2, 1)), shoot, intDiv(md.9, if(skill = 5, 2, 1)), s1 = 3 AND tm1 <= 0, 0, greatest(-100, tm1))),   -- Nightmare: fast monsters
+                       if(tg = 0 AND blk = 0, dmg, 0), toUInt8(s != 4 AND s1 = 4), toUInt8(shoot AND LT AND md.4 = 3 AND dT >= md.1 + 50),
+                       tg, if(tg > 0, tg, blk), if(tg > 0 OR blk > 0, dmg, 0), use, tp.1, tp.2,
+                       toUInt8(multiIf(NOT shoot, 0, t = 3006, 1, md.4 = 2 OR (md.4 = 3 AND dT < md.1 + 50), 2, 1))), 'Tuple(Int32, Float64, Float64, UInt32, UInt8, Int16, Int32, UInt8, UInt8, UInt16, UInt16, Int32, UInt32, Float64, Float64, UInt8)'), [if(shoot AND LT AND NOT (md.4 = 3 AND dT >= md.1 + 50) AND NOT (t = 3006 AND dT > 160 + md.1 + 16),
+                                toInt32(arraySum(arrayMap(k -> if(multiIf(md.4 IN (2, 3) OR tg > 0, true,
+                                  (cityHash64(session, mtick, (i * 256 + tk) * 8 + k, 5) % 65536) / 65536 < 1 - pow(1 - least(1, atan(16 / greatest(d, 1)) * if(pw1[3] > mtick, 0.5, 1) / (2 * pi()) * 4096 / 256), 2)),
+                                  md.5 + (cityHash64(session, mtick, (i * 256 + tk) * 8 + k, 4) % 65536) / 65536 * (md.6 - md.5), 0), range(md.7)))), 0)])[1], [if(shoot AND tg = 0 AND md.4 = 1, arrayMin(arrayPushBack(arrayMap((ox, oy, oh, ot, oj) ->
+                         arrayMap(c -> if(oj != i AND oh > 0 AND c > 0 AND c < 1 AND pow(ox - x - (px - x) * c, 2) + pow(oy - y - (py - y) * c, 2) < pow(rads[oj], 2),
+                                          (c, toUInt16(oj)), (2., toUInt16(0))),
+                                  [((ox - x) * (px - x) + (oy - y) * (py - y)) / greatest(1., d * d)])[1], mx, my, hp2, types, arrayEnumerate(mx)), (2., toUInt16(0)))).2,
+                         toUInt16(0))])[1], [if(s1 != 1 AND NOT shoot, toUInt32(0), greatest(
+                       arrayFirst(l -> (((mv.1 - x) * (l.2 - y) - (mv.2 - y) * (l.1 - x) < 0) != ((mv.1 - x) * (l.2 + l.4 - y) - (mv.2 - y) * (l.1 + l.3 - x) < 0) AND (l.3 * (y - l.2) - l.4 * (x - l.1) < 0) != (l.3 * (mv.2 - l.2) - l.4 * (mv.1 - l.1) < 0)), dictGet('doom.dict_muse', 'walks', M)).5,
+                       if(mv0.1 = x AND mv0.2 = y AND dT > md.1 + 30,
+                          arrayFirst(l -> arrayMin(t -> pow(x - l.1 - t * l.3, 2) + pow(y - l.2 - t * l.4, 2), [greatest(0, least(1, ((x - l.1) * l.3 + (y - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]) < pow(md.1 + 24, 2), dictGet('doom.dict_muse', 'doors', M)).5, toUInt32(0))))])[1], [arrayMap(tl -> if(tl.3 = 0 AND tl.4 = 0, mv0, (tl.5, tl.6)), [arrayFirst(l -> (((mv0.1 - x) * (l.2 - y) - (mv0.2 - y) * (l.1 - x) < 0) != ((mv0.1 - x) * (l.2 + l.4 - y) - (mv0.2 - y) * (l.1 + l.3 - x) < 0) AND (l.3 * (y - l.2) - l.4 * (x - l.1) < 0) != (l.3 * (mv0.2 - l.2) - l.4 * (mv0.1 - l.1) < 0))
+                       AND l.3 * (y - l.2) - l.4 * (x - l.1) < 0, dictGet('doom.dict_mtele', 'lines', M))])[1]])[1], [multiIf(shoot AND t = 3006,
+                 arrayMap(c -> if(dictGet('doom.dict_fine', 'sector', (M * 16777216 + toUInt64(greatest(0, floor((c.1 - X0) / 16))) + toUInt64(greatest(0, floor((c.2 - Y0) / 16))) * NX)) = 65535, (x, y), c),
+                          [(x + (tp.1 - x) / greatest(dT, 1) * least(160., greatest(0., dT - md.1 - 16)), y + (tp.2 - y) / greatest(dT, 1) * least(160., greatest(0., dT - md.1 - 16)))])[1],
+               s1 = 1 AND dT > md.1 + 30,
+                 arrayMap(st -> arrayFirst(c -> NOT arrayExists(l -> arrayMin(t -> pow(c.1 - l.1 - t * l.3, 2) + pow(c.2 - l.2 - t * l.4, 2), [greatest(0, least(1, ((c.1 - l.1) * l.3 + (c.2 - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]) < least(pow(least(md.1, 24), 2), arrayMin(t -> pow(x - l.1 - t * l.3, 2) + pow(y - l.2 - t * l.4, 2), [greatest(0, least(1, ((x - l.1) * l.3 + (y - l.2) * l.4) / (l.3 * l.3 + l.4 * l.4)))]) - 0.01) AND (l.5 = 1 OR (md.10 = 0 AND (least(cl[l.6], cl[l.7]) - greatest(fl[l.6], fl[l.7]) < 56 OR greatest(fl[l.6], fl[l.7]) - fl[sec + 1] > 24))), dictGet('doom.dict_fine', 'lines', (M * 16777216 + toUInt64(greatest(0, floor((c.1 - X0) / 16))) + toUInt64(greatest(0, floor((c.2 - Y0) / 16))) * NX)))
+                     AND NOT arrayExists((ox, oy, oh, ot, oj) -> oj != i AND oh > 0
+                           AND abs(ox - c.1) < md.1 + rads[oj] AND abs(oy - c.2) < md.1 + rads[oj]
+                           AND NOT (abs(ox - x) < md.1 + rads[oj] AND abs(oy - y) < md.1 + rads[oj]),
+                         mx, my, hp2, types, arrayEnumerate(mx)),
+                     [(x + (tp.1 - x) / dT * st, y + (tp.2 - y) / dT * st), (x + (tp.1 - x) / dT * st, y), (x, y + (tp.2 - y) / dT * st), (x, y)]),
+                   [md.2])[1], (x, y))])[1], [s1 = 2 AND tm1 <= 0])[1], [s1 = 1 AND tm1 <= 0 AND LT AND md.4 != 0 AND (md.4 != 2 OR dT < md.1 + 50 OR t = 3006)
+                       AND (cityHash64(session, mtick, (i * 256 + tk), 2) % 65536) / 65536 < 0.07 * if(md.4 = 2 AND t != 3006, 1, (256 - least(200, greatest(0, dT - 64 - if(md.4 = 1, 128, 0)) / if(t IN (7, 16), 2, 1))) / 256)])[1], [if(s1 != s, multiIf(s1 = 3, 8, s1 = 1, 15, s1 = 4, 420, 0), tm - 1)])[1], [multiIf(s = 5, 5, s = 4 AND skill = 5 AND t NOT IN (2035) AND tm <= 0 AND (cityHash64(session, mtick, (i * 256 + tk), 15) % 65536) / 65536 < 0.05, 0, s = 4, 4, h <= 0, 4, ((i = tgt AND tk = 0) OR hm OR atk > 0) AND (cityHash64(session, mtick, (i * 256 + tk), 1) % 65536) / 65536 * 256 < md.3, 3,
+                        s = 0 AND ((L AND ((px - x) * cos(ang) + (py - y) * sin(ang) >= 0 OR d <= 64)) OR (fired AND d < 1200 AND (amb = 0 OR L))
+                                   OR (i = tgt AND tk = 0) OR hm OR atk > 0), 1, s)])[1], [if(tg > 0, dT < 1024, L)])[1], [if(tg > 0, hypot(tp.1 - x, tp.2 - y), d)])[1], [if(tg > 0, (mx[tg], my[tg]), (px, py))])[1], [toUInt16(multiIf(atk > 0 AND atk != i AND hp2[atk] > 0, atk, tg0 > 0 AND hp2[tg0] > 0, tg0, 0))])[1], [dictGet('doom.dict_mtype', ('radius', 'speed', 'pain', 'atk', 'dmin', 'dmax', 'pellets', 'windup', 'cool', 'fly'), t)])[1], [acc.1], [acc.2], [acc.3], [acc.4], [acc.5], [acc.6], [hypot(px - acc.2, py - acc.3)], [hmI AND tk = 0], [if(tk = 0, atkI, toUInt16(0))], [acc.10])[1]])[1],
+          range(dt), CAST((hI, xI, yI, secI, sI, tmI, 0, 0, 0, tgI, 0, 0, 0, 0., 0., 0), 'Tuple(Int32, Float64, Float64, UInt32, UInt8, Int16, Int32, UInt8, UInt8, UInt16, UInt16, Int32, UInt32, Float64, Float64, UInt8)')), arrayEnumerate(types), types, hp2, mx, my, msec, ms, mt, dist, los,
+               arrayMap((v, a) -> v > 0 AND a = 0, mo.2, mo.4), dictGet('doom.dict_mon', 'angs', M), dictGet('doom.dict_mon', 'ambs', M), mtg0,
+               arrayMap((a, b) -> greatest(a, b), mo.4, pd.2)) AS res
     FROM (
       -- B) shooting: fire if the refire wait is over and there is ammo. Damage the nearest visible monster within (radius + spread × distance) of the aim line
-      SELECT session, dt, M, X0, Y0, NX, px, py, pa, fl, cl, mtick, types, mx, my, msec, ms, mt, dist, los, health1, armor1, weapons1, wcur1,
-        kills, dead0, hurt_ts, cmsg1, pseen2, dkeep,
-        fire AND dead0 = 0 AND wcd - dt <= 0 AND (wd.1 = 0 OR ammo1[wd.1] >= wd.2) AS fired,
-        if(fired, arrayFirst(i -> los[i] AND al[i] > 0 AND al[i] < wd.7 + dictGetFloat64('doom.dict_mtype', 'radius', types[i])
-                              AND abs(pp[i]) < dictGetFloat64('doom.dict_mtype', 'radius', types[i]) + 6 + al[i] * wd.6,
+      SELECT session, dt, M, X0, Y0, NX, px, py, pz, pa, fl, cl, mtick, types, mx, my, msec, ms, mt, dist, los, health1, armor1, weapons1, wcur1,
+        kills, dead0, hurt_ts, cmsg1, pseen2, dkeep, mo, pw1, sec1, fdmg, mtg0, pd, mdoor0, boss0, rads, skill, snd0,
+        -- the weapon tic by tic (Doom's psprite timing): when it is ready (wcd = 0) and the trigger is held with enough ammo, a firing sequence of 'cool' tics starts;
+        -- the shot goes off 'delay' tics into it (even if the trigger is let go). → (tics left in the sequence, shots this batch, tic of the last shot)
+        arrayFold((a, k) -> arrayMap(w1 -> (toInt32(greatest(0, w1 - 1)), toUInt32(a.2 + (w1 > 0 AND w1 = wd.8 - wd.9 AND dead0 = 0)),
+                                            if(w1 > 0 AND w1 = wd.8 - wd.9, toInt32(k), a.3)),
+                                     [if(a.1 = 0 AND fire AND dead0 = 0 AND (wd.1 = 0 OR ammo1[greatest(1, wd.1)] >= (a.2 + 1) * wd.2), toInt32(wd.8), a.1)])[1],
+                  range(dt), (toInt32(greatest(0, wcd)), toUInt32(0), toInt32(-1))) AS wf,
+        wf.2 AS nshot, nshot > 0 AS fired, wf.3 AS wlast, wd.8 AS wcool,
+        if(fired AND wcur1 NOT IN (5, 6, 7), arrayFirst(i -> los[i] AND al[i] > 0 AND al[i] < wd.7 + rads[i]
+                              AND abs(pp[i]) < rads[i] + 6 + al[i] * wd.6,
                            arraySort(i -> al[i], arrayEnumerate(al))), 0) AS tgt,
-        toInt32(arraySum(arrayMap(k -> wd.3 + (cityHash64(session, mtick, k, 9) % 65536) / 65536 * (wd.4 - wd.3), range(wd.5)))) AS shot,
-        arrayMap((h, i) -> if(i = tgt, h - shot, h), hp, arrayEnumerate(hp)) AS hp2,
-        arrayMap((a, k) -> if(fired AND k = wd.1, a - wd.2, a), ammo1, [1, 2, 3, 4]) AS ammo2,
-        toInt16(if(fired, wd.8, greatest(0, wcd - dt))) AS wcd2, if(fired, now64(3), fire_ts) AS fire_ts2,
+        toInt32(arraySum(arrayMap(k -> wd.3 + (cityHash64(session, mtick, k, 9) % 65536) / 65536 * (wd.4 - wd.3), range(wd.5 * nshot))) * if(wcur1 = 1 AND pw1[2] > 0, 10, 1)) AS shot,   -- every pellet of every shot; berserk fist
+        arrayMap((h, i, md, pdm, sc) -> if(i = tgt, h - shot, h) - md - pdm
+                     - if(h > 0 AND cl[sc + 1] - fl[sc + 1] < 56, 10 * (intDiv(mtick, 4) - intDiv(mtick - dt, 4)), 0),   -- crushed monsters
+                 hp, arrayEnumerate(hp), mo.2, pd.1, msec) AS hp2,
+        arrayMap((a, k) -> toInt16(if(fired AND k = wd.1, a - nshot * wd.2, a)), ammo1, [1, 2, 3, 4]) AS ammo2,
+        toInt16(wf.1) AS wcd2, if(fired, now64(3), fire_ts) AS fire_ts2,
         -- hit effects (last 8, dropped after 1.5 s): blood in front of a hit monster (radius + 4 toward the player); a missed hitscan or melee weapon puffs on the first wall on the aim line.
         -- The wall is found by scanning the same grid lines as sight() (16-unit cells) up to the weapon range: the nearest crossing of a line that blocks bullet height (about eye level, z+36)
         arraySlice(arrayConcat(arrayFilter(e -> dateDiff('millisecond', e.5, now64(3)) < 1500, fx0),
-            if(fired AND tgt > 0, [arrayMap(br -> (mx[tgt] + (px - mx[tgt]) * br, my[tgt] + (py - my[tgt]) * br, fl[msec[tgt] + 1] + 32., toUInt8(2), now64(3)), [(dictGetFloat64('doom.dict_mtype', 'radius', types[tgt]) + 4) / greatest(dist[tgt], 1)])[1]], CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))')),
+            if(fired AND tgt > 0, [arrayMap(br -> (mx[tgt] + (px - mx[tgt]) * br, my[tgt] + (py - my[tgt]) * br, fl[msec[tgt] + 1] + 32., toUInt8(2), now64(3)), [(rads[tgt] + 4) / greatest(dist[tgt], 1)])[1]], CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))')),
             if(fired AND tgt = 0 AND wcur1 IN (1, 2, 3, 4, 8),
                arrayMap(t -> (px + cos(pa) * (t - 4), py + sin(pa) * (t - 4), pz + 36., toUInt8(1), now64(3)), arrayFilter(t -> t <= wd.7, [arrayMin(arrayPushBack(arrayMap(l -> ((l.1 - px) * l.4 - (l.2 - py) * l.3) / (cos(pa) * l.4 - sin(pa) * l.3), arrayFilter(l -> (l.5 = 1 OR least(cl[l.6], cl[l.7]) <= greatest(fl[l.6], fl[l.7]) OR pz + 36 < greatest(fl[l.6], fl[l.7]) OR pz + 36 > least(cl[l.6], cl[l.7])) AND ((((px + cos(pa) * wd.7) - px) * (l.2 - py) - ((py + sin(pa) * wd.7) - py) * (l.1 - px) < 0) != (((px + cos(pa) * wd.7) - px) * (l.2 + l.4 - py) - ((py + sin(pa) * wd.7) - py) * (l.1 + l.3 - px) < 0) AND (l.3 * (py - l.2) - l.4 * (px - l.1) < 0) != (l.3 * ((py + sin(pa) * wd.7) - l.2) - l.4 * ((px + cos(pa) * wd.7) - l.1) < 0)), arrayFlatten(arrayMap(q -> dictGet('doom.dict_fine', 'lines', (M * 16777216 + toUInt64(greatest(0, floor((q.1 - X0) / 16))) + toUInt64(greatest(0, floor((q.2 - Y0) / 16))) * NX)), arrayMap(f -> (px + cos(pa) * f, py + sin(pa) * f), range(0, toUInt32(wd.7) + 16, 16)))))), 1e9))])),
                CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))'))), -8) AS fx2
       FROM (
-        SELECT *, dictGet('doom.dict_weapon', ('ammo_t', 'cost', 'dmin', 'dmax', 'pellets', 'spread', 'range', 'cool'), toUInt64(wcur1)) AS wd,
+        SELECT *, dictGet('doom.dict_weapon', ('ammo_t', 'cost', 'dmin', 'dmax', 'pellets', 'spread', 'range', 'cool', 'delay'), toUInt64(wcur1)) AS wd,
           arrayMap((x, y) -> (x - px) * cos(pa) + (y - py) * sin(pa), mx, my) AS al,
-          arrayMap((x, y) -> (y - py) * cos(pa) - (x - px) * sin(pa), mx, my) AS pp
+          arrayMap((x, y) -> (y - py) * cos(pa) - (x - px) * sin(pa), mx, my) AS pp,
+          -- missiles: move, collide, explode → (per-missile results, damage per monster, damage to the player, monster that hit each monster)
+          arrayMap(mr -> (mr, arrayMap((x, y, h, t, j) -> toInt32(arraySum(arrayMap(r -> if(r.12 = 1,
+                 if(r.10 = j, r.11, 0) + if(r.6 IN (4, 7) AND t NOT IN (7, 16), greatest(0, 128 - greatest(0, greatest(abs(r.1 - x), abs(r.2 - y)) - rads[j])), 0)
+                 + if(r.6 = 6 AND los[j] AND hypot(x - px, y - py) < 1024
+                      AND abs((y - py) * cos(pa) - (x - px) * sin(pa)) < (x - px) * cos(pa) + (y - py) * sin(pa), 270, 0), 0), mr))),
+               mx, my, hp, types, arrayEnumerate(mx)), toInt32(arraySum(arrayMap(r -> if(r.12 = 1, if(r.10 = -1, r.11, 0) + if(r.6 IN (4, 7), greatest(0, 128 - greatest(0, greatest(abs(r.1 - px), abs(r.2 - py)) - 16)), 0), 0), mr))), arrayMap(j -> arrayMax(arrayPushBack(arrayMap(r -> if(r.12 = 1 AND r.10 = j AND r.7 > 0, r.7, toUInt16(0)), mr), toUInt16(0))), arrayEnumerate(mx))), [arrayMap((m, k) -> multiIf(
+    m.8 = 1, (m.1, m.2, m.3, m.4, m.5, m.6, m.7, toUInt8(1), m.9, toInt32(0), toInt32(0), toUInt8(0), toUInt8(dateDiff('millisecond', m.9, now64(3)) > 700)),
+    m.8 = 2, (m.1, m.2, m.3, 0., 0., m.6, m.7, toUInt8(1), now64(3), toInt32(0), toInt32(0), toUInt8(1), toUInt8(0)),
+    arrayMap(sv -> arrayMap(tw -> arrayMap(tp -> arrayMap(tm -> arrayMap(th -> if(th <= 1,
+                (m.1 + sv.1 * greatest(0., th - 0.05), m.2 + sv.2 * greatest(0., th - 0.05), m.3, 0., 0., m.6, m.7, toUInt8(1), now64(3),
+                 toInt32(multiIf(tm.1 = th, toInt32(tm.2), tp = th, -1, 0)), toInt32([3, 5, 8, 20, 5, 100, 0][m.6] * (1 + floor((cityHash64(session, mtick, k, 11) % 65536) / 65536 * 8))), toUInt8(1), toUInt8(0)),
+                (m.1 + sv.1, m.2 + sv.2, m.3, m.4, m.5, m.6, m.7, toUInt8(0), m.9, toInt32(0), toInt32(0), toUInt8(0),
+                 toUInt8(dateDiff('millisecond', m.9, now64(3)) > 8000))), [least(tw, tp, tm.1)])[1], [arrayMin(arrayPushBack(arrayMap((x, y, h, t, j) ->
+                       arrayMap(c -> if(h > 0 AND j != m.7 AND (m.7 = 0 OR t != types[m.7]) AND pow(x - m.1 - sv.1 * c, 2) + pow(y - m.2 - sv.2 * c, 2) < pow(rads[j] + [6., 6., 6., 11., 13., 13., 0.][m.6], 2),
+                                        (c, toUInt32(j)), (2., toUInt32(0))),
+                                [greatest(0., least(1., ((x - m.1) * sv.1 + (y - m.2) * sv.2) / greatest(1e-9, sv.1 * sv.1 + sv.2 * sv.2)))])[1],
+                       mx, my, hp, types, arrayEnumerate(mx)), (2., toUInt32(0))))])[1], [if(m.7 = 0, 2., arrayMap(c -> if(pow(px - m.1 - sv.1 * c, 2) + pow(py - m.2 - sv.2 * c, 2) < pow(16 + [6., 6., 6., 11., 13., 13., 0.][m.6], 2), c, 2.),
+                     [greatest(0., least(1., ((px - m.1) * sv.1 + (py - m.2) * sv.2) / greatest(1e-9, sv.1 * sv.1 + sv.2 * sv.2)))])[1])])[1], [arrayMin(arrayPushBack(arrayMap(l -> ((l.1 - m.1) * l.4 - (l.2 - m.2) * l.3) / (sv.1 * l.4 - sv.2 * l.3),
+                   arrayFilter(l -> (l.5 = 1 OR least(cl[l.6], cl[l.7]) <= greatest(fl[l.6], fl[l.7]) OR m.3 < greatest(fl[l.6], fl[l.7]) OR m.3 + 8 > least(cl[l.6], cl[l.7])) AND ((((m.1 + sv.1) - m.1) * (l.2 - m.2) - ((m.2 + sv.2) - m.2) * (l.1 - m.1) < 0) != (((m.1 + sv.1) - m.1) * (l.2 + l.4 - m.2) - ((m.2 + sv.2) - m.2) * (l.1 + l.3 - m.1) < 0) AND (l.3 * (m.2 - l.2) - l.4 * (m.1 - l.1) < 0) != (l.3 * ((m.2 + sv.2) - l.2) - l.4 * ((m.1 + sv.1) - l.1) < 0)),
+                     arrayFlatten(arrayMap(q -> dictGet('doom.dict_fine', 'lines', (M * 16777216 + toUInt64(greatest(0, floor((q.1 - X0) / 16))) + toUInt64(greatest(0, floor((q.2 - Y0) / 16))) * NX)),
+                       arrayMap(f -> (m.1 + sv.1 * f, m.2 + sv.2 * f), arrayMap(i -> i / (toUInt32(ceil(hypot(sv.1, sv.2) / 16)) + 1),
+                                range(toUInt32(ceil(hypot(sv.1, sv.2) / 16)) + 2))))))), 2.))])[1], [(m.4 * dt, m.5 * dt)])[1]), mis0, arrayEnumerate(mis0))])[1] AS mo,
+          -- last tick's monster-on-monster hits → (damage per monster, attacker per monster)
+          (arrayMap(j -> toInt32(arraySum(arrayMap(p -> if(p.1 = j, p.3, 0), mpd0))), arrayEnumerate(hp)),
+           arrayMap(j -> arrayMax(arrayPushBack(arrayMap(p -> if(p.1 = j, p.2, toUInt16(0)), mpd0), toUInt16(0))), arrayEnumerate(hp))) AS pd
         FROM (
           -- A) new item effects → weapon switch → distance and sight
-          SELECT session, dt, fire, M, X0, Y0, NX, px, py, pz, pa, fl, cl, mtick, types, hp, mx, my, msec, ms, mt, wcd, kills, dead0, fire_ts, hurt_ts, fx0,
-            length(picked) AS pseen2,
+          SELECT session, dt, fire, M, X0, Y0, NX, px, py, pz, pa, fl, cl, mtick, types, hp, mx, my, msec, ms, mt, wcd, kills, dead0, fire_ts, hurt_ts, fx0, mis0, psec, pw0, sec0, mtg0, mpd0, mdoor0, boss0, skill, snd0,
+            length(picked) AS pseen2, dictGet('doom.dict_sspec', 'special', M * 65536 + psec) AS pspec,
             -- dropped item pickup: the original touch test (player radius 16 + item 20 = box of 36). A dropped clip gives half like the original (5 bullets), a shotgun 4 shells.
             --   added straight to ammo and weapons instead of into fx (an alias referenced many times) — analysis cost
             arrayFilter(d -> dead0 = 0 AND abs(d.1 - px) < 36 AND abs(d.2 - py) < 36, drops0) AS dpick,
             arrayFilter(d -> NOT (dead0 = 0 AND abs(d.1 - px) < 36 AND abs(d.2 - py) < 36), drops0) AS dkeep,
             arrayCount(d -> d.4 = 2, dpick) AS dshot,
-            arrayMap(t -> dictGet('doom.dict_itemfx', ('hp', 'hpmax', 'armor', 'armormax', 'ammo', 'wbit'),
+            arrayMap(t -> dictGet('doom.dict_itemfx', ('hp', 'hpmax', 'armor', 'armormax', 'ammo', 'wbit', 'pw'),
                                   dictGet('doom.dict_thing', 'type', M * 65536 + t)), arraySlice(picked, pseen + 1)) AS fx,
             toInt16(if(dead0 = 1, health, arrayFold((v, f) -> toInt64(if(f.1 > 0, greatest(v, least(v + f.1, f.2)), v)), fx, toInt64(health)))) AS health1,
             toInt16(arrayFold((v, f) -> toInt64(if(f.3 > 0, greatest(v, least(v + f.3, f.4)), v)), fx, toInt64(armor))) AS armor1,
-            arrayMap((a, k, cap, dr) -> toInt16(least(cap, a + arraySum(arrayMap(f -> f.5[k], fx)) + dr)), ammo, [1, 2, 3, 4], [200, 50, 50, 300],
+            -- ammo caps double with a backpack (weapon bit 0)
+            -- skills 1 and 5 give double ammo (Doom's P_GiveAmmo)
+            arrayMap((a, k, cap, dr) -> toInt16(least(cap * if(bitTest(weapons1, 0), 2, 1), a + (arraySum(arrayMap(f -> f.5[k], fx)) + dr) * if(skill IN (1, 5), 2, 1))), ammo, [1, 2, 3, 4], [200, 50, 50, 300],
                      [5 * (length(dpick) - dshot), 4 * dshot, 0, 0]) AS ammo1,
             toUInt16(bitOr(arrayFold((v, f) -> toUInt64(bitOr(v, f.6)), fx, toUInt64(weapons)), if(dshot > 0, 8, 0))) AS weapons1,
             greatest(arrayMax(arrayPushBack(arrayMap(f -> if(f.6 > 0 AND bitAnd(weapons, f.6) = 0, toUInt8(log2(f.6)), toUInt8(0)), fx), toUInt8(0))),
                      toUInt8(if(dshot > 0 AND NOT bitTest(weapons, 3), 3, 0))) AS wnew,
-            toUInt8(multiIf(wreq > 0 AND bitTest(weapons1, wreq), wreq, wnew > 0, wnew, wcur)) AS wcur1,
-            multiIf(wnew > 0, 'You got the ' || dictGet('doom.dict_weapon', 'name', toUInt64(wnew)) || '!', wreq > 0 AND NOT bitTest(weapons1, wreq), 'You don''t have that weapon yet.',
-                    arrayExists(d -> d.4 = 2, dpick), 'Picked up shotgun shells.', notEmpty(dpick), 'Picked up a clip.', '') AS cmsg1,
+            toUInt8(multiIf(wreq > 0 AND bitTest(weapons1, wreq), wreq, wnew > 0, wnew, arrayExists(f -> f.7 = 2, fx), 1, wcur)) AS wcur1,   -- berserk → fist
+            -- powerups (Doom durations: invulnerability 30 s, invisibility 60 s, radiation suit 60 s, light amp 120 s; berserk and map last the level)
+            arrayMap(k -> if(arrayExists(f -> f.7 = k, fx), mtick + [1050, 0, 2100, 2100, 0, 4200][k] + if(k IN (2, 5), 1, 0), pw0[k]), range(1, 7)) AS pw1,
+            -- damaging floors every 32 tics while standing in the sector (5: 10, 7: 5, 4/16: 20). The radiation suit protects (4/16 still hurt 5 times in 256)
+            toInt32((intDiv(mtick, 32) - intDiv(mtick - dt, 32)) * multiIf(dead0 = 1, 0, pspec = 5, 10, pspec = 7, 5, pspec IN (4, 16), 20, 0)
+                    * if(pw1[4] > mtick AND NOT (pspec IN (4, 16) AND (cityHash64(session, mtick, 0, 14) % 65536) / 65536 < 5 / 256), 0, 1)
+                    -- crushers: 10 every 4 tics while squeezed (P_ChangeSector)
+                    + if(dead0 = 0 AND joinGet('doom.player_live', 'crush', session) = 1, 10 * (intDiv(mtick, 4) - intDiv(mtick - dt, 4)), 0)) AS fdmg,
+            -- secrets: entering a special-9 sector counts it once
+            if(pspec = 9 AND NOT has(sec0, toUInt32(psec)), arrayPushBack(sec0, toUInt32(psec)), sec0) AS sec1,
+            -- dropped items: the same pickup messages as the things (Freedoom's strings); things picked by the player tick show theirs there
+            multiIf(arrayExists(d -> d.4 = 2, dpick), dictGet('doom.dict_itemfx', 'msg', toUInt64(2001)), notEmpty(dpick), dictGet('doom.dict_itemfx', 'msg', toUInt64(2007)), '') AS cmsg1,
             arrayMap((x, y) -> sqrt(pow(x - px, 2) + pow(y - py, 2)), mx, my) AS dist,
+            arrayMap(t -> dictGetFloat64('doom.dict_mtype', 'radius', t), types) AS rads,
             -- like the original, check the REJECT table first (can the player's sector see the monster's sector), then test walls only for monsters that pass
             arrayMap((x, y, h, d, ms_) -> h > 0 AND d < 2000 AND VIS[ms_ + 1] = 1 AND NOT arrayExists(q -> arrayExists(l -> (l.5 = 1 OR least(cl[l.6], cl[l.7]) <= greatest(fl[l.6], fl[l.7])) AND (((x - px) * (l.2 - py) - (y - py) * (l.1 - px) < 0) != ((x - px) * (l.2 + l.4 - py) - (y - py) * (l.1 + l.3 - px) < 0) AND (l.3 * (py - l.2) - l.4 * (px - l.1) < 0) != (l.3 * (y - l.2) - l.4 * (x - l.1) < 0)), dictGet('doom.dict_fine', 'lines', (M * 16777216 + toUInt64(greatest(0, floor((q.1 - X0) / 16))) + toUInt64(greatest(0, floor((q.2 - Y0) / 16))) * NX))), arrayMap(f -> (px + (x - px) * f, py + (y - py) * f), arrayMap(i -> i / ceil(d / 24), range(toUInt32(ceil(d / 24)) + 1)))), mx, my, hp, dist, msec) AS los
           FROM (
@@ -290,12 +435,20 @@ FROM (
               joinGet('doom.mon_live', 'hp', session) AS hp, joinGet('doom.mon_live', 'mx', session) AS mx, joinGet('doom.mon_live', 'my', session) AS my,
               joinGet('doom.mon_live', 'msec', session) AS msec, joinGet('doom.mon_live', 'ms', session) AS ms, joinGet('doom.mon_live', 'mt', session) AS mt,
               joinGet('doom.mon_live', 'health', session) AS health, joinGet('doom.mon_live', 'armor', session) AS armor,
-              joinGet('doom.mon_live', 'ammo', session) AS ammo, joinGet('doom.mon_live', 'weapons', session) AS weapons,
+              -- a session with no combat row (e.g. a page left open across a server restart) starts from the defaults instead of failing
+              if(length(joinGet('doom.mon_live', 'ammo', session)) = 4, joinGet('doom.mon_live', 'ammo', session), CAST([50, 0, 0, 0], 'Array(Int16)')) AS ammo,
+              joinGet('doom.mon_live', 'weapons', session) AS weapons,
               joinGet('doom.mon_live', 'wcur', session) AS wcur, joinGet('doom.mon_live', 'wcd', session) AS wcd,
               joinGet('doom.mon_live', 'pseen', session) AS pseen, joinGet('doom.mon_live', 'kills', session) AS kills,
               joinGet('doom.mon_live', 'dead', session) AS dead0, joinGet('doom.mon_live', 'fire_ts', session) AS fire_ts,
               joinGet('doom.mon_live', 'hurt_ts', session) AS hurt_ts, joinGet('doom.mon_live', 'fx', session) AS fx0,
-              joinGet('doom.mon_live', 'drops', session) AS drops0
+              joinGet('doom.mon_live', 'drops', session) AS drops0, joinGet('doom.mon_live', 'mis', session) AS mis0,
+              joinGet('doom.player_live', 'sector', session) AS psec,
+              if(length(joinGet('doom.mon_live', 'pw', session)) = 6, joinGet('doom.mon_live', 'pw', session), [0, 0, 0, 0, 0, 0]) AS pw0,
+              joinGet('doom.mon_live', 'secrets', session) AS sec0,
+              if(length(joinGet('doom.mon_live', 'mtg', session)) = length(types), joinGet('doom.mon_live', 'mtg', session), arrayMap(x -> toUInt16(0), types)) AS mtg0,
+              joinGet('doom.mon_live', 'mpd', session) AS mpd0, joinGet('doom.mon_live', 'mdoor', session) AS mdoor0, joinGet('doom.mon_live', 'boss', session) AS boss0,
+              joinGet('doom.player_live', 'skill', session) AS skill, joinGet('doom.mon_live', 'snd', session) AS snd0
             FROM (SELECT {sess:UInt64} AS session, {dt:UInt8} AS dt0, bitTest({keys:UInt16}, 8) AS fire, {wpn:UInt8} AS wreq)
           )
         )
@@ -305,25 +458,33 @@ FROM (
 )
 SETTINGS max_threads = 1, optimize_inverse_dictionary_lookup = 0$doomsql$;
 INSERT INTO programs SELECT 'mon_init', $doomsql$INSERT INTO doom.mon_live
-SELECT session, toUInt8(M) AS map, toUInt64(0) AS mtick, dictGet('doom.dict_mon', 'hps', M) AS hp, dictGet('doom.dict_mon', 'xs', M) AS mx,
+SELECT session, toUInt8(M) AS map, toUInt64(0) AS mtick,
+       arrayMap((h, f) -> if(bitAnd(f, SKB) != 0, h, 0), dictGet('doom.dict_mon', 'hps', M), dictGet('doom.dict_mon', 'skfs', M)) AS hp, dictGet('doom.dict_mon', 'xs', M) AS mx,
        dictGet('doom.dict_mon', 'ys', M) AS my, dictGet('doom.dict_mon', 'secs', M) AS msec,
-       arrayMap(i -> toUInt8(0), dictGet('doom.dict_mon', 'hps', M)) AS ms, arrayMap(i -> toInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mt,
+       arrayMap(f -> toUInt8(if(bitAnd(f, SKB) != 0, 0, 5)), dictGet('doom.dict_mon', 'skfs', M)) AS ms, arrayMap(i -> toInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mt,
        toInt16(100) AS health, toInt16(0) AS armor,
        CAST([50, 0, 0, 0], 'Array(Int16)') AS ammo, toUInt16(6) AS weapons, toUInt8(2) AS wcur,
        toInt16(0) AS wcd, toUInt32(0) AS pseen, toUInt16(0) AS kills, toUInt8(0) AS dead, now64(3) AS fire_ts, toDateTime64(0, 3) AS hurt_ts,
-       toUInt8(0) AS calm, '' AS cmsg, CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS fx, CAST([], 'Array(Tuple(Float64, Float64, UInt32, UInt8))') AS drops
+       toUInt8(0) AS calm, '' AS cmsg, CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS fx, CAST([], 'Array(Tuple(Float64, Float64, UInt32, UInt8))') AS drops, CAST([], 'Array(Tuple(Float64, Float64, Float64, Float64, Float64, UInt8, UInt16, UInt8, DateTime64(3)))') AS mis, CAST([0, 0, 0, 0, 0, 0], 'Array(UInt64)') AS pw, CAST([], 'Array(UInt32)') AS secrets,
+       arrayMap(x -> toUInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mtg, CAST([], 'Array(Tuple(UInt16, UInt16, Int32))') AS mpd,
+       CAST([], 'Array(Tuple(UInt32, UInt64))') AS mdoor, toUInt8(0) AS boss, CAST([], 'Array(Tuple(UInt64, String, Float64, Float64))') AS snd
 FROM (SELECT session, toUInt64(joinGet('doom.player_live', 'map', session)) AS M,
+             multiIf(joinGet('doom.player_live', 'skill', session) <= 2, 1, joinGet('doom.player_live', 'skill', session) = 3, 2, 4) AS SKB,
              false AS c
       FROM (SELECT toUInt64({sess:UInt64}) AS session))$doomsql$;
 INSERT INTO programs SELECT 'mon_carry', $doomsql$INSERT INTO doom.mon_live
-SELECT session, toUInt8(M) AS map, toUInt64(0) AS mtick, dictGet('doom.dict_mon', 'hps', M) AS hp, dictGet('doom.dict_mon', 'xs', M) AS mx,
+SELECT session, toUInt8(M) AS map, toUInt64(0) AS mtick,
+       arrayMap((h, f) -> if(bitAnd(f, SKB) != 0, h, 0), dictGet('doom.dict_mon', 'hps', M), dictGet('doom.dict_mon', 'skfs', M)) AS hp, dictGet('doom.dict_mon', 'xs', M) AS mx,
        dictGet('doom.dict_mon', 'ys', M) AS my, dictGet('doom.dict_mon', 'secs', M) AS msec,
-       arrayMap(i -> toUInt8(0), dictGet('doom.dict_mon', 'hps', M)) AS ms, arrayMap(i -> toInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mt,
+       arrayMap(f -> toUInt8(if(bitAnd(f, SKB) != 0, 0, 5)), dictGet('doom.dict_mon', 'skfs', M)) AS ms, arrayMap(i -> toInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mt,
        toInt16(if(c, joinGet('doom.mon_live', 'health', session), 100)) AS health, toInt16(if(c, joinGet('doom.mon_live', 'armor', session), 0)) AS armor,
        CAST(if(c, joinGet('doom.mon_live', 'ammo', session), [50, 0, 0, 0]), 'Array(Int16)') AS ammo, toUInt16(if(c, joinGet('doom.mon_live', 'weapons', session), 6)) AS weapons, toUInt8(if(c, joinGet('doom.mon_live', 'wcur', session), 2)) AS wcur,
        toInt16(0) AS wcd, toUInt32(0) AS pseen, toUInt16(0) AS kills, toUInt8(0) AS dead, now64(3) AS fire_ts, toDateTime64(0, 3) AS hurt_ts,
-       toUInt8(0) AS calm, '' AS cmsg, CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS fx, CAST([], 'Array(Tuple(Float64, Float64, UInt32, UInt8))') AS drops
+       toUInt8(0) AS calm, '' AS cmsg, CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS fx, CAST([], 'Array(Tuple(Float64, Float64, UInt32, UInt8))') AS drops, CAST([], 'Array(Tuple(Float64, Float64, Float64, Float64, Float64, UInt8, UInt16, UInt8, DateTime64(3)))') AS mis, CAST([0, 0, 0, 0, 0, 0], 'Array(UInt64)') AS pw, CAST([], 'Array(UInt32)') AS secrets,
+       arrayMap(x -> toUInt16(0), dictGet('doom.dict_mon', 'hps', M)) AS mtg, CAST([], 'Array(Tuple(UInt16, UInt16, Int32))') AS mpd,
+       CAST([], 'Array(Tuple(UInt32, UInt64))') AS mdoor, toUInt8(0) AS boss, CAST([], 'Array(Tuple(UInt64, String, Float64, Float64))') AS snd
 FROM (SELECT session, toUInt64(joinGet('doom.player_live', 'map', session)) AS M,
+             multiIf(joinGet('doom.player_live', 'skill', session) <= 2, 1, joinGet('doom.player_live', 'skill', session) = 3, 2, 4) AS SKB,
              joinGet('doom.mon_live', 'dead', session) = 0 AND joinGet('doom.mon_live', 'health', session) > 0 AS c
       FROM (SELECT toUInt64({sess:UInt64}) AS session))$doomsql$;
 INSERT INTO programs SELECT 'combat_calm', $doomsql$SELECT joinGet('doom.mon_live', 'calm', toUInt64({sess:UInt64})) AS calm$doomsql$;
@@ -343,7 +504,9 @@ WITH toUInt64({sess:UInt64}) AS s,
      least(el0, joinGet('doom.player_live', 'ext', s)) AS el,
      joinGet('doom.player_live', 'x', s) + joinGet('doom.player_live', 'momx', s) * el AS px,
      joinGet('doom.player_live', 'y', s) + joinGet('doom.player_live', 'momy', s) * el AS py,
-     joinGet('doom.player_live', 'z', s) + 41 AS ez,
+     -- view bob (P_CalcHeight): bob = min(16, (momx² + momy²) / 4), the eye moves ± bob/2 over 20 tics; a dead player's eye sinks to 6
+     least(16., (pow(joinGet('doom.player_live', 'momx', s), 2) + pow(joinGet('doom.player_live', 'momy', s), 2)) / 4) AS BOB,
+     joinGet('doom.player_live', 'z', s) + if(joinGet('doom.mon_live', 'dead', s) = 1, 6, 41 + BOB / 2 * sin(2 * pi() * joinGet('doom.player_live', 'tick', s) / 20)) AS ez,
      joinGet('doom.player_live', 'angle', s) + (toInt8(bitTest(joinGet('doom.player_live', 'keys', s), 2)) - toInt8(bitTest(joinGet('doom.player_live', 'keys', s), 3)))
         * if(bitTest(joinGet('doom.player_live', 'keys', s), 6), 0.1227, 0.0614) * el0 AS pa,
      cos(pa) AS ca, sin(pa) AS sa,
@@ -355,16 +518,33 @@ WITH toUInt64({sess:UInt64}) AS s,
      joinGet('doom.mon_live', 'mx', s) AS MX, joinGet('doom.mon_live', 'my', s) AS MY,
      joinGet('doom.mon_live', 'ms', s) AS MS, joinGet('doom.mon_live', 'msec', s) AS MSEC,
      -- hit effects (x, y, z, 1 puff / 2 blood, time created): puff PUFF A–D 4 frames × 4 tics, blood BLUD C·B·A 3 frames × 8 tics (original durations)
-     joinGet('doom.mon_live', 'fx', s) AS FX,
+     -- hit effects and teleport fog: the combat tick's list plus the player tick's teleports
+     arrayConcat(joinGet('doom.mon_live', 'fx', s), joinGet('doom.player_live', 'tfog', s)) AS FX,
      -- dropped items (x, y, sector, 1 clip / 2 shotgun): where a zombie died
      joinGet('doom.mon_live', 'drops', s) AS DR,
-     greatest(1, joinGet('doom.mon_live', 'wcur', s)) * 2 + (dateDiff('millisecond', joinGet('doom.mon_live', 'fire_ts', s), now64(3)) < 150) AS WS,
+     -- missiles (x, y, z, vx, vy, kind, owner, state 0 flying / 1-2 exploding, state time): fullbright, flight frames alternate, explosion frames by age
+     joinGet('doom.mon_live', 'mis', s) AS MIS,
+     -- the weapon being held (1–8) and its animation. Doom's psprite sequences (info.c durations), counted in tics from the shot: (frame 1=A..4=D, tic it ends);
+     --   after the last entry it is back to A (the chainsaw idles A/B). The muzzle flash is a second, fullbright psprite drawn over the weapon.
+     --   fire_ts is stamped when the combat query starts and becomes visible about one combat query (~150 ms) later, so the clock starts from there.
+     greatest(1, joinGet('doom.mon_live', 'wcur', s)) AS WS,
+     greatest(0, dateDiff('millisecond', joinGet('doom.mon_live', 'fire_ts', s), now64(3)) - 150) * 0.035 AS FE,
+     toUInt8(greatest(arrayFirst(q -> FE < q.2, CAST([[(3,4),(4,9),(3,13),(2,18)], [(2,6),(3,10),(2,15)], [(1,7),(2,12),(3,17),(4,21),(3,26),(2,31)], [(1,4),(2,8)], [(2,12)], [(1,3),(2,23)], [(2,30)], [(3,4),(4,8)]], 'Array(Array(Tuple(UInt8, Float64)))')[WS]).1,
+                      if(WS = 8, 1 + intDiv(toInt64(intDiv(toUnixTimestamp64Milli(now64(3)) * 35, 1000)), 4) % 2, 1))) AS WF,
+     arrayFirst(q -> FE < q.2, CAST([[], [(1,7)], [(1,4),(2,7)], [(1,5)], [(1,3),(2,7),(3,11),(4,15)], [(1,4)], [(1,11),(2,17)], []], 'Array(Array(Tuple(UInt8, Float64)))')[WS]).1 AS FF,
      -- clocks: animated texture frame (every 8 tics = 229 ms), tics for light effects (35/s)
      toUInt64(intDiv(toUnixTimestamp64Milli(now64(3)), 229)) AS AT, toInt64(intDiv(toUnixTimestamp64Milli(now64(3)) * 35, 1000)) AS LT,
+     -- powerups fix the colormap like Doom's fixedcolormap: invulnerability = 32 (inverse grey), light amp visor = 1; both blink in their last 4 seconds
+     joinGet('doom.player_live', 'lt', s) AS LTO,   -- sector light levels changed by light-change lines
+     arrayMap(w -> w.1, arrayFilter(w -> w.3 = 1 OR TK - toFloat64(w.2) < 35, joinGet('doom.player_live', 'sw', s))) AS SWA,   -- switches showing SW2
+     multiIf(joinGet('doom.player_live', 'skill', s) <= 2, 1, joinGet('doom.player_live', 'skill', s) = 3, 2, 4) AS SKB,   -- thing flag bit of this skill
+     joinGet('doom.mon_live', 'pw', s) AS PW, toInt64(joinGet('doom.mon_live', 'mtick', s)) AS MTK,
+     multiIf(length(PW) = 6 AND (toInt64(PW[1]) - MTK > 128 OR (toInt64(PW[1]) > MTK AND bitAnd(toInt64(PW[1]) - MTK, 8) != 0)), 32,
+             length(PW) = 6 AND (toInt64(PW[6]) - MTK > 128 OR (toInt64(PW[6]) > MTK AND bitAnd(toInt64(PW[6]) - MTK, 8) != 0)), 1, -1) AS FIXCM,
      {W:UInt16} AS W, {H:UInt16} AS H, W / 2 AS proj, intDiv(H, 2) AS cy   -- integer like Doom's centery: with odd H the horizon row (cy - r - 0.5 = 0) went infinite and left a black line
 SELECT toUInt32(r * W + c) AS i,
        dictGetUInt8('doom.dict_cmap', 'c', toUInt64(
-           multiIf(tp.1 = 5, 0,
+           multiIf(FIXCM >= 0, FIXCM, tp.1 >= 9, 28, tp.1 = 5, 0,
                    tp.1 <= 1, greatest(0, least(31, fsm - intDiv(intDiv(160, least(127, toInt32(least(abs(pt), 1e6) / 16)) + 1), 2))),
                    wl)) * 256
          + if(tp.1 >= 6, toUInt64(stc - 1),
@@ -403,57 +583,61 @@ FROM (
                 SELECT c, k, rx, ry, kind, xoff, two_sided, both_sky, flat_startmap AS fsm,
                        wall_startmap AS wsm,
                        ((ax - px) * ey - (ay - py) * ex) / den AS t,
-                       if(kind = 2, -1, t) AS ord,
+                       if(kind = 2, if(wsel >= 16, -2, -1), t) AS ord,   -- the flash comes after (on top of) the weapon
                        ((ax - px) * ry - (ay - py) * rx) / den * ln AS udist,
-                       if(kind IN (0, 3), tpl, [(toUInt8(6 + fr.2), fr.3, fr.4, fr.7, toUInt8(1), 0.)]) AS tpl2,
-                       multiIf(kind IN (0, 3), CL[ni], kind = 1, if(fz > -1e8, fz, FL[ni]) + fr.6, ez + 68 + fr.6) AS n_ceil,
+                       if(kind IN (0, 3), tpl, [(toUInt8(6 + fr.2 + if(kind = 1 AND bitAnd(wsel, 8) != 0, 3, 0)), fr.3, fr.4, fr.7, toUInt8(1), 0.)]) AS tpl2,   -- 9/10 = spectre (fuzz)
+                       multiIf(kind IN (0, 3), CL[ni], kind = 1, if(fz > -1e8, fz, FL[ni]) + fr.6, ez + 68 + fr.6 - BOB * abs(sin(2 * pi() * TK / 64))) AS n_ceil,
                        multiIf(kind IN (0, 3), FL[ni], n_ceil - fr.4) AS n_floor,
                        CL[ri] AS r_ceil, FL[ri] AS r_floor
                 FROM (
-                    SELECT c, k, rx, ry, kind, xoff, tpl, two_sided, both_sky, flat_startmap, wall_startmap, ni, ri, fr, ax, ay, ex, ey, ln, fz,
+                    SELECT c, k, rx, ry, kind, xoff, tpl, two_sided, both_sky, flat_startmap, wall_startmap, ni, ri, fr, ax, ay, ex, ey, ln, fz, wsel,
                            rx * ey - ry * ex AS den
                     FROM (
                         SELECT c, (c + 0.5 - W / 2) / (W / 2) AS k, cos(pa) + k * sin(pa) AS rx, sin(pa) - k * cos(pa) AS ry,
-                               kind, sxoff AS xoff, atpl AS tpl, two_sided, both_sky, lsm.1 AS flat_startmap, lsm.2 AS wall_startmap, ni, ri, fz,
+                               kind, sxoff AS xoff, atpl AS tpl, two_sided, both_sky, lsm.1 AS flat_startmap, lsm.2 AS wall_startmap, ni, ri, fz, wsel,
                                -- sprites: viewing angle → one of 8 rotation frames. weapon: 160 units ahead, 159 to the left of the viewpoint (same screen placement as Doom's psprites)
                                if(kind IN (0, 3), (toUInt64(0), toUInt8(0), toUInt32(0), toUInt32(0), toInt16(0), toInt16(0), toUInt64(0)),
                                   rots[toUInt8(floor(((atan2(y1 - py, x1 - px) - ta + 9 * pi() / 8)
                                         - floor((atan2(y1 - py, x1 - px) - ta + 9 * pi() / 8) / (2 * pi())) * 2 * pi()) / (pi() / 4))) % 8 + 1]) AS fr,
-                               multiIf(kind IN (0, 1, 3), x1, px + 160 * cos(pa) - 159 * sin(pa)) - if(kind IN (0, 3), 0, fr.5 * sin(pa)) AS ax,
-                               multiIf(kind IN (0, 1, 3), y1, py + 160 * sin(pa) + 159 * cos(pa)) + if(kind IN (0, 3), 0, fr.5 * cos(pa)) AS ay,
+                               multiIf(kind IN (0, 1, 3), x1, px + 160 * cos(pa) - (159 - BOB * cos(2 * pi() * TK / 64)) * sin(pa)) - if(kind IN (0, 3), 0, fr.5 * sin(pa)) AS ax,   -- weapon bob
+                               multiIf(kind IN (0, 1, 3), y1, py + 160 * sin(pa) + (159 - BOB * cos(2 * pi() * TK / 64)) * cos(pa)) + if(kind IN (0, 3), 0, fr.5 * cos(pa)) AS ay,
                                if(kind IN (0, 3), x2 - x1, fr.3 * sin(pa)) AS ex, if(kind IN (0, 3), y2 - y1, -fr.3 * cos(pa)) AS ey,
                                if(kind IN (0, 3), len, toFloat64(fr.3)) AS ln
                         FROM (
                             -- 2) culling: REJECT (the original sector visibility table: only sectors visible from the player's sector) → front side → 90° view
                                     -- animated textures: point the template base at the current frame. light effects: shift the colormap by the difference between the sector's current and base light (the weapon uses the player's sector)
-                                    SELECT kind, x1, y1, x2, y2, len, two_sided, both_sky, sxoff, ni, ri, rots, ta, hw, fz,
-                                           arrayMap(t -> (t.1, t.2, t.3, if(t.1 >= 5, t.4, arrayMap(a -> if(a.1 <= 1, t.4, toUInt64(a.3 + ((a.2 + AT) % a.1) * a.4)), [dictGet('doom.dict_anim', ('n', 'k', 'b0', 'sz'), t.4)])[1]), t.5, t.6), tpl) AS atpl,
-                                           arrayMap(d -> (greatest(0, least(60, toInt64(flat_startmap) + d)), greatest(0, least(60, toInt64(if(kind = 2, (15 - least(15, intDiv(dictGetInt16('doom.dict_sector', 'light', psec), 16))) * 4, wall_startmap)) + d))),
-                                                    [if(fx > 0, 0, arrayMap(q -> if(q.1 = 0, 0, (intDiv(q.2, 16) - intDiv(multiIf(q.1 IN (2, 4, 13), if((LT + q.4) % 20 < 5, toInt64(q.2), toInt64(q.3)), q.1 IN (3, 12), if((LT + q.4) % 40 < 5, toInt64(q.2), toInt64(q.3)), q.1 = 8, q.3 + toInt64(abs((LT * 8 + q.4) % (2 * greatest(1, q.2 - q.3)) - greatest(1, q.2 - q.3))), q.1 = 1, if(cityHash64(q.4, intDiv(LT, 8)) % 5 = 0, toInt64(q.2), toInt64(q.3)), greatest(toInt64(q.3), q.2 - toInt64(cityHash64(q.4, intDiv(LT, 4)) % 4) * 16)), 16)) * 4), [dictGet('doom.dict_slight', ('spec', 'lmax', 'lmin', 'phase'), if(kind = 2, psec, M * 65536 + ni - 1))])[1])])[1] AS lsm,
+                                    SELECT kind, x1, y1, x2, y2, len, two_sided, both_sky, sxoff, ni, ri, rots, ta, hw, fz, wsel,
+                                           arrayMap(t -> (t.1, t.2, t.3, if(t.1 >= 5, t.4, arrayMap(a -> if(a.1 <= 1, t.4, toUInt64(a.3 + ((a.2 + AT) % a.1) * a.4)), [dictGet('doom.dict_anim', ('n', 'k', 'b0', 'sz'), t.4)])[1]), t.5, t.6), arrayMap(t -> (t.1, t.2, t.3, if(t.1 < 5 AND kind = 0 AND has(SWA, tid), dictGetOrDefault('doom.dict_switch', 'b', t.4, t.4), t.4), t.5, t.6), tpl)) AS atpl,
+                                           arrayMap(d -> (greatest(0, least(60, toInt64(flat_startmap) + d)), greatest(0, least(60, toInt64(if(kind = 2, if(wsel >= 16, 0, (15 - least(15, intDiv(dictGetInt16('doom.dict_sector', 'light', psec), 16))) * 4), wall_startmap)) + d))),
+                                                    [if(fx > 0 OR mslot > 0 OR (kind = 2 AND wsel >= 16), 0, arrayMap(o -> (intDiv(dictGetInt16('doom.dict_sector', 'light', M * 65536 + o.1), 16) - intDiv(o.2, 16)) * 4, arrayFilter(o -> toUInt64(o.1) = if(kind = 2, toUInt64(psec - M * 65536), toUInt64(ni) - 1), LTO))[1] + arrayMap(q -> if(q.1 = 0, 0, (intDiv(q.2, 16) - intDiv(multiIf(q.1 IN (2, 4, 13), if((LT + q.4) % 20 < 5, toInt64(q.2), toInt64(q.3)), q.1 IN (3, 12), if((LT + q.4) % 40 < 5, toInt64(q.2), toInt64(q.3)), q.1 = 8, q.3 + toInt64(abs((LT * 8 + q.4) % (2 * greatest(1, q.2 - q.3)) - greatest(1, q.2 - q.3))), q.1 = 1, if(cityHash64(q.4, intDiv(LT, 8)) % 5 = 0, toInt64(q.2), toInt64(q.3)), greatest(toInt64(q.3), q.2 - toInt64(cityHash64(q.4, intDiv(LT, 4)) % 4) * 16)), 16)) * 4), [dictGet('doom.dict_slight', ('spec', 'lmax', 'lmin', 'phase'), if(kind = 2, psec, M * 65536 + ni - 1))])[1])])[1] AS lsm,
                                            ((x1 - px) * ca + (y1 - py) * sa) AS f1, ((x1 - px) * sa - (y1 - py) * ca) AS s1, ((x2 - px) * ca + (y2 - py) * sa) AS f2, ((x2 - px) * sa - (y2 - py) * ca) AS s2
                                     FROM (
                                         -- 1) only this map's objects (primary key range read). Monsters use their current position, sector and state (2 alternating walk frames / attack / pain / corpse),
                                         --    and face the player when awake. Only the weapon being held. Hit effects (fx slots) use position, height and age from the session array
-                                        SELECT kind, tid, fx,
-                                               multiIf(mi > 0, MX[mi], fx > 0, FX[fx].1, dr > 0, DR[dr].1, x1) AS x1, multiIf(mi > 0, MY[mi], fx > 0, FX[fx].2, dr > 0, DR[dr].2, y1) AS y1,
-                                               multiIf(mi > 0, MX[mi], fx > 0, FX[fx].1, dr > 0, DR[dr].1, x2) AS x2, multiIf(mi > 0, MY[mi], fx > 0, FX[fx].2, dr > 0, DR[dr].2, y2) AS y2,
+                                        SELECT kind, tid, fx, mslot, wsel,
+                                               multiIf(mi > 0, MX[mi], fx > 0, FX[fx].1, dr > 0, DR[dr].1, mslot > 0, MIS[mslot].1, x1) AS x1, multiIf(mi > 0, MY[mi], fx > 0, FX[fx].2, dr > 0, DR[dr].2, mslot > 0, MIS[mslot].2, y1) AS y1,
+                                               multiIf(mi > 0, MX[mi], fx > 0, FX[fx].1, dr > 0, DR[dr].1, mslot > 0, MIS[mslot].1, x2) AS x2, multiIf(mi > 0, MY[mi], fx > 0, FX[fx].2, dr > 0, DR[dr].2, mslot > 0, MIS[mslot].2, y2) AS y2,
                                                len, two_sided, both_sky, xoff + if(scroll, TK, 0) AS sxoff, flat_startmap,
                                                -- puffs are fullbright like the original, blood uses the light of the player's sector
-                                               multiIf(fx > 0, if(FX[fx].4 = 1, 0, (15 - least(15, intDiv(dictGetInt16('doom.dict_sector', 'light', psec), 16))) * 4),
+                                               multiIf(mslot > 0, 0, fx > 0, if(FX[fx].4 IN (1, 3), 0, (15 - least(15, intDiv(dictGetInt16('doom.dict_sector', 'light', psec), 16))) * 4),
                                                        dr > 0, (15 - least(15, intDiv(dictGetInt16('doom.dict_sector', 'light', M * 65536 + DR[dr].3), 16))) * 4, wall_startmap) AS wall_startmap,
                                                multiIf(mi > 0, toUInt16(MSEC[mi] + 1), dr > 0, toUInt16(DR[dr].3 + 1), ni) AS ni,
                                                multiIf(mi > 0, toUInt16(MSEC[mi] + 1), dr > 0, toUInt16(DR[dr].3 + 1), ri) AS ri, tpl,
-                                               dateDiff('millisecond', FX[fx].5, now64(3)) AS fage,
+                                               dateDiff('millisecond', FX[fx].5, now64(3)) AS fage, dateDiff('millisecond', MIS[mslot].9, now64(3)) AS mage,
                                                rotset[multiIf(mi > 0, multiIf(MS[mi] = 4, 5, MS[mi] = 3, 4, MS[mi] = 2, 3, MS[mi] = 1, 1 + toUInt8(intDiv(toUInt64(TK), 6) % 2), 1),
-                                                              fx > 0, if(FX[fx].4 = 1, 1 + least(3, intDiv(fage, 115)), 5 + least(2, intDiv(fage, 230))),
-                                                              dr > 0, DR[dr].4, 1)] AS rots,
-                                               if(mi > 0 AND MS[mi] IN (1, 2, 3), atan2(py - MY[mi], px - MX[mi]), ta) AS ta, hw,
-                                               if(fx > 0, FX[fx].3, -1e9) AS fz
+                                                              fx > 0, multiIf(FX[fx].4 = 1, 1 + least(3, intDiv(fage, 115)), FX[fx].4 = 3, 8 + least(9, intDiv(fage, 171)), 5 + least(2, intDiv(fage, 230))),
+                                                              dr > 0, DR[dr].4,
+                                                              mslot > 0, if(MIS[mslot].8 = 0, 1 + intDiv(mage, 114) % 2, 3 + least(length(rotset) - 3, intDiv(mage, 115))),
+                                                              kind = 2, if(wsel >= 16, FF, WF), 1)] AS rots,
+                                               multiIf(mi > 0 AND MS[mi] IN (1, 2, 3), atan2(py - MY[mi], px - MX[mi]), mslot > 0, atan2(MIS[mslot].5, MIS[mslot].4), ta) AS ta, hw,
+                                               multiIf(fx > 0, FX[fx].3, mslot > 0, MIS[mslot].3 - 8, -1e9) AS fz
                                         FROM doom.render_objs
-                                        WHERE map IN (0, M) AND (kind != 2 OR wsel = WS)
-                                          AND (fx = 0 OR (fx <= length(FX) AND fage < if(FX[fx].4 = 1, 460, 690))) AND (dr = 0 OR dr <= length(DR))
+                                        WHERE map IN (0, M) AND (kind != 2 OR ((wsel = WS OR (wsel = 16 + WS AND FF > 0)) AND joinGet('doom.mon_live', 'dead', s) = 0))
+                                          AND (fx = 0 OR (fx <= length(FX) AND fage < multiIf(FX[fx].4 = 1, 460, FX[fx].4 = 3, 1710, 690))) AND (dr = 0 OR dr <= length(DR))
+                                          AND (kind != 1 OR bitAnd(wsel, SKB) != 0) AND NOT (mi > 0 AND MS[mi] = 5)   -- this skill's things; monsters absent on it
+                                          AND (mslot = 0 OR (mslot <= length(MIS) AND MIS[mslot].6 = mkind AND (MIS[mslot].8 = 0 OR mage < (length(rotset) - 2) * 115)))
                                     )
-                                    WHERE kind = 2 OR ((fx > 0 OR VIS[ni] = 1) AND NOT (kind = 1 AND has(PK, tid)) AND (
+                                    WHERE kind = 2 OR ((fx > 0 OR mslot > 0 OR VIS[ni] = 1) AND NOT (kind = 1 AND has(PK, tid)) AND (
                                           (kind = 1 AND f1 > 1 AND abs(s1) < f1 + hw)
                                        OR (kind IN (0, 3) AND (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1) < 0 AND NOT (f1 < 1 AND f2 < 1)
                                            AND NOT (s1 > f1 AND s2 > f2) AND NOT (-s1 > f1 AND -s2 > f2))))
@@ -475,103 +659,13 @@ WHERE y.2 > y.1 AND tp.2 > 0
   AND isFinite((vt - ez) * proj / (cy - r - 0.5) AS pt)
   AND isFinite(multiIf(tp.1 = 5, floor((pa - atan(k)) / (2 * pi()) * 1024), tp.1 <= 1, px + pt * rx, xoff + udist) AS u)
   AND isFinite(multiIf(tp.1 = 5, r * 200 / H, tp.1 <= 1, -(py + pt * ry), vt - (ez - (r + 0.5 - cy) * t / proj)) AS v)
+  -- spectre: Doom's fuzz darkens what is behind; approximated by a shimmering dark dither of the sprite
+  AND (tp.1 < 9 OR (r + c + toUInt32(AT)) % 2 = 0)
   AND (tp.1 < 6 OR (dictGetUInt16('doom.dict_sprtex', 'c',
-          tp.4 + toUInt64(if(tp.1 = 8, (toInt64(floor(u)) % tp.2 + tp.2) % tp.2, least(tp.2 - 1, greatest(0, if(tp.1 = 7, tp.2 - 1 - toInt64(floor(u)), toInt64(floor(u))))))) * tp.3
+          tp.4 + toUInt64(if(tp.1 = 8, (toInt64(floor(u)) % tp.2 + tp.2) % tp.2, least(tp.2 - 1, greatest(0, if(tp.1 IN (7, 10), tp.2 - 1 - toInt64(floor(u)), toInt64(floor(u))))))) * tp.3
                + toUInt64(least(tp.3 - 1, greatest(0, toInt64(floor(v)))))) AS stc) != 0)
 -- Plan optimisation off: this query spends ~18 ms in plan optimisation (QueryPlanOptimize) alone and gains nothing. Off, the output is identical and 5–20 % faster (measured at widths 320–960 on 3 maps).
---   render_lite keeps it on, because it gets slower without it at high resolutions.
 SETTINGS max_threads = 1, optimize_inverse_dictionary_lookup = 0, query_plan_enable_optimizations = 0$doomsql$;
-INSERT INTO programs SELECT 'render_lite', $doomsql$-- Lightweight render program (doom.programs 'render_lite'): the scene only, no sprites or weapon. parameters: sess, W, H
--- The level the auto-tuner uses when CPU is short. The query text is shorter, so analysis costs about half.
--- Viewpoint: extrapolated by the time since the last tick (in tics) using momentum and turn input (so the view stays smooth with long tick intervals).
---   The maximum extrapolation (ext) is stored by the tick after checking the path is free of walls.
-WITH toUInt64({sess:UInt64}) AS s,
-     toUInt64(joinGet('doom.player_live', 'map', s)) AS M,
-     least(5., greatest(0., dateDiff('millisecond', joinGet('doom.player_live', 'ts', s), now64(3)) * 0.035)) AS el0,
-     least(el0, joinGet('doom.player_live', 'ext', s)) AS el,
-     joinGet('doom.player_live', 'x', s) + joinGet('doom.player_live', 'momx', s) * el AS px,
-     joinGet('doom.player_live', 'y', s) + joinGet('doom.player_live', 'momy', s) * el AS py,
-     joinGet('doom.player_live', 'z', s) + 41 AS ez,
-     joinGet('doom.player_live', 'angle', s) + (toInt8(bitTest(joinGet('doom.player_live', 'keys', s), 2)) - toInt8(bitTest(joinGet('doom.player_live', 'keys', s), 3)))
-        * if(bitTest(joinGet('doom.player_live', 'keys', s), 6), 0.1227, 0.0614) * el0 AS pa,
-     cos(pa) AS ca, sin(pa) AS sa,
-     joinGet('doom.player_live', 'fl', s) AS FL, joinGet('doom.player_live', 'cl', s) AS CL,
-     joinGet('doom.player_live', 'picked', s) AS PK, toFloat64(joinGet('doom.player_live', 'tick', s)) AS TK,
-     M * 65536 + joinGet('doom.player_live', 'sector', s) AS psec,
-     dictGet('doom.dict_vis', 'vis', psec) AS VIS,
-     -- clocks: animated texture frame (every 8 tics = 229 ms), tics for light effects (35/s)
-     toUInt64(intDiv(toUnixTimestamp64Milli(now64(3)), 229)) AS AT, toInt64(intDiv(toUnixTimestamp64Milli(now64(3)) * 35, 1000)) AS LT,
-     {W:UInt16} AS W, {H:UInt16} AS H, W / 2 AS proj, intDiv(H, 2) AS cy   -- integer like Doom's centery: with odd H the horizon row (cy - r - 0.5 = 0) went infinite and left a black line
-SELECT toUInt32(r * W + c) AS i,
-       dictGetUInt8('doom.dict_cmap', 'c', toUInt64(
-           multiIf(tp.1 = 5, 0,
-                   tp.1 <= 1, greatest(0, least(31, fsm - intDiv(intDiv(160, least(127, toInt32(least(abs(pt), 1e6) / 16)) + 1), 2))),
-                   wl)) * 256
-         + dictGetUInt8('doom.dict_texel', 'c',
-             tp.4 + toUInt64((toInt64(floor(u)) % tp.2 + tp.2) % tp.2) * tp.3 + toUInt64((toInt64(floor(v)) % tp.3 + tp.3) % tp.3))) AS col
-FROM (
-    -- 3) per hit, the screen y range [y0, y1) of the 5 spans + each span's reference height (moves with doors and lifts)
-    SELECT c, k, rx, ry, t, udist, xoff, fsm, tpl,
-        greatest(0, least(31, wsm - intDiv(least(47, toInt32(2560 / greatest(t, 1))), 2))) AS wl,
-        [ (clip_top, least(if(both_sky, yc_r, yc_n), clip_bot)),
-          (greatest(yf_n, clip_top), clip_bot),
-          (if(two_sided, 0, greatest(yc_n, clip_top)), if(two_sided, 0, least(yf_n, clip_bot))),
-          (if(two_sided AND NOT both_sky, greatest(yc_n, clip_top), 0), if(two_sided AND NOT both_sky, least(yc_r, clip_bot), 0)),
-          (if(two_sided, greatest(yf_r, clip_top), 0), if(two_sided, least(yf_n, clip_bot), 0)) ] AS ys,
-        [n_ceil, n_floor, r_ceil, r_floor] AS hts
-    FROM (
-        -- 2) occlusion: per column, accumulate in distance order (window prefix max)
-        SELECT c, k, rx, ry, t, udist, xoff, fsm, wsm, tpl, two_sided, both_sky, yc_n, yf_n, yc_r, yf_r,
-            n_ceil, n_floor, r_ceil, r_floor,
-            greatest(0, ifNull(max(open_top) OVER w, 0)) AS clip_top,
-            least(H, ifNull(H - max(H - open_bot) OVER w, H)) AS clip_bot
-        FROM (
-            -- 1b) project to screen y (with current sector heights)
-            SELECT c, k, rx, ry, t, udist, xoff, tpl, two_sided, both_sky, fsm, wsm, n_ceil, n_floor, r_ceil, r_floor,
-                   cy - (n_ceil - ez) * proj / t AS yc_n, cy - (n_floor - ez) * proj / t AS yf_n,
-                   cy - (r_ceil - ez) * proj / t AS yc_r, cy - (r_floor - ez) * proj / t AS yf_r,
-                   if(two_sided, greatest(yc_n, yc_r), H) AS open_top,
-                   if(two_sided, least(yf_n, yf_r), 0) AS open_bot
-            FROM (
-                -- 1a) side × ray intersection (only when the viewpoint is on the side's right)
-                SELECT c, k, rx, ry, xoff, tpl, two_sided, both_sky,
-                       flat_startmap AS fsm, wall_startmap AS wsm,
-                       ((x1 - px) * (y2 - y1) - (y1 - py) * (x2 - x1)) / den AS t,
-                       ((x1 - px) * ry - (y1 - py) * rx) / den * len AS udist,
-                       CL[ni] AS n_ceil, FL[ni] AS n_floor, CL[ri] AS r_ceil, FL[ri] AS r_floor
-                FROM (
-                    SELECT c, (c + 0.5 - W / 2) / (W / 2) AS k, cos(pa) + k * sin(pa) AS rx, sin(pa) - k * cos(pa) AS ry,
-                           rx * (y2 - y1) - ry * (x2 - x1) AS den,
-                           x1, y1, x2, y2, len, sxoff AS xoff, atpl AS tpl, two_sided, both_sky, lsm.1 AS flat_startmap, lsm.2 AS wall_startmap, ni, ri
-                    FROM (
-                                -- REJECT (only sectors visible from the player's sector) → front side → 90° view
-                                -- animated textures (current frame) and sector light effects (colormap shift) work as in render
-                                SELECT x1, y1, x2, y2, len, xoff + if(scroll, TK, 0) AS sxoff, two_sided, both_sky, ni, ri,
-                                       arrayMap(t -> (t.1, t.2, t.3, if(t.1 >= 5, t.4, arrayMap(a -> if(a.1 <= 1, t.4, toUInt64(a.3 + ((a.2 + AT) % a.1) * a.4)), [dictGet('doom.dict_anim', ('n', 'k', 'b0', 'sz'), t.4)])[1]), t.5, t.6), tpl) AS atpl,
-                                       arrayMap(d -> (greatest(0, least(60, toInt64(flat_startmap) + d)), greatest(0, least(60, toInt64(wall_startmap) + d))),
-                                                [arrayMap(q -> if(q.1 = 0, 0, (intDiv(q.2, 16) - intDiv(multiIf(q.1 IN (2, 4, 13), if((LT + q.4) % 20 < 5, toInt64(q.2), toInt64(q.3)), q.1 IN (3, 12), if((LT + q.4) % 40 < 5, toInt64(q.2), toInt64(q.3)), q.1 = 8, q.3 + toInt64(abs((LT * 8 + q.4) % (2 * greatest(1, q.2 - q.3)) - greatest(1, q.2 - q.3))), q.1 = 1, if(cityHash64(q.4, intDiv(LT, 8)) % 5 = 0, toInt64(q.2), toInt64(q.3)), greatest(toInt64(q.3), q.2 - toInt64(cityHash64(q.4, intDiv(LT, 4)) % 4) * 16)), 16)) * 4), [dictGet('doom.dict_slight', ('spec', 'lmax', 'lmin', 'phase'), M * 65536 + ni - 1)])[1]])[1] AS lsm,
-                                       ((x1 - px) * ca + (y1 - py) * sa) AS f1, ((x1 - px) * sa - (y1 - py) * ca) AS s1, ((x2 - px) * ca + (y2 - py) * sa) AS f2, ((x2 - px) * sa - (y2 - py) * ca) AS s2
-                                FROM doom.sides_hot
-                                WHERE map = M AND VIS[ni] = 1 AND (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1) < 0
-                                  AND NOT (f1 < 1 AND f2 < 1) AND NOT (s1 > f1 AND s2 > f2) AND NOT (-s1 > f1 AND -s2 > f2)
-                    ) ARRAY JOIN range(toInt32(W)) AS c
-                )
-                WHERE den != 0 AND t > 1 AND udist BETWEEN 0 AND len
-            )
-        )
-        WINDOW w AS (PARTITION BY c ORDER BY t ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
-    )
-    WHERE clip_top < clip_bot
-)
-ARRAY JOIN tpl AS tp, ys AS y
--- 4) spans → pixels: (u, v) → one texel Dictionary lookup + one COLORMAP Dictionary lookup
-ARRAY JOIN range(greatest(0, toInt32(ceil(y.1 - 0.5))), least(H, toInt32(ceil(y.2 - 0.5)))) AS r
-WHERE y.2 > y.1 AND tp.2 > 0
-  AND isFinite(((if(tp.5 = 0, 0, hts[tp.5]) + tp.6) AS vt) - ez)
-  AND isFinite((vt - ez) * proj / (cy - r - 0.5) AS pt)
-  AND isFinite(multiIf(tp.1 = 5, floor((pa - atan(k)) / (2 * pi()) * 1024), tp.1 <= 1, px + pt * rx, xoff + udist) AS u)
-  AND isFinite(multiIf(tp.1 = 5, r * 200 / H, tp.1 <= 1, -(py + pt * ry), vt - (ez - (r + 0.5 - cy) * t / proj)) AS v)
-SETTINGS max_threads = 1, optimize_inverse_dictionary_lookup = 0$doomsql$;
 INSERT INTO programs SELECT 'new_game', $doomsql$INSERT INTO doom.player_live
 SELECT session, toUInt8(M) AS map, toUInt64(0) AS tick, dictGetFloat64('doom.dict_mapinfo', 'sx', M) AS x,
        dictGetFloat64('doom.dict_mapinfo', 'sy', M) AS y, fl[sec + 1] AS z, dictGetFloat64('doom.dict_mapinfo', 'sa', M) AS angle,
@@ -580,7 +674,11 @@ SELECT session, toUInt8(M) AS map, toUInt64(0) AS tick, dictGetFloat64('doom.dic
        arrayMap(i -> (toUInt8(0), toUInt16(0)), range(dictGet('doom.dict_map', 'nact', M))) AS mv,
        arrayMap(i -> CAST((0, 0., 0., 0., 0., 0., 0, 0, 0, 0), 'Tuple(UInt16, Float64, Float64, Float64, Float64, Float64, UInt16, UInt8, UInt8, UInt8)'), range(dictGet('doom.dict_map', 'nact', M))) AS mp,
        toUInt8(0) AS inv, CAST([], 'Array(UInt32)') AS used, CAST([], 'Array(UInt32)') AS picked,
-       dictGet('doom.dict_mapinfo', 'name', M) || ' start' AS msg, toUInt64(0) AS msg_tick, 0. AS ext, toUInt8(0) AS quiet
+       dictGet('doom.dict_mapinfo', 'name', M) || ' start' AS msg, toUInt64(0) AS msg_tick, 0. AS ext, toUInt8(0) AS quiet,
+       CAST([], 'Array(Tuple(UInt16, Int16))') AS lt, toUInt64(0) AS mdseen, CAST([], 'Array(Tuple(UInt32, UInt64, UInt8))') AS sw,
+       toUInt8(greatest(1, least(5, {skill:UInt8}))) AS skill, CAST([], 'Array(Tuple(UInt64, String, Float64, Float64))') AS psnd,
+       arrayMap(v -> toUInt8(v), dictGet('doom.dict_vis', 'vis', M * 65536 + sec)) AS seen,
+       CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS tfog, toUInt8(0) AS crush
 FROM (SELECT session, M, dictGet('doom.dict_start', 'sector', M) AS sec, dictGet('doom.dict_map', 'floors', M) AS fl
       FROM (SELECT toUInt64({sess:UInt64}) AS session, toUInt64({map:UInt8}) AS M))
 WHERE M BETWEEN 1 AND 36$doomsql$;
@@ -592,18 +690,26 @@ SELECT session, toUInt8(M) AS map, toUInt64(0) AS tick, dictGetFloat64('doom.dic
        arrayMap(i -> (toUInt8(0), toUInt16(0)), range(dictGet('doom.dict_map', 'nact', M))) AS mv,
        arrayMap(i -> CAST((0, 0., 0., 0., 0., 0., 0, 0, 0, 0), 'Tuple(UInt16, Float64, Float64, Float64, Float64, Float64, UInt16, UInt8, UInt8, UInt8)'), range(dictGet('doom.dict_map', 'nact', M))) AS mp,
        toUInt8(0) AS inv, CAST([], 'Array(UInt32)') AS used, CAST([], 'Array(UInt32)') AS picked,
-       dictGet('doom.dict_mapinfo', 'name', M) || ' start' AS msg, toUInt64(0) AS msg_tick, 0. AS ext, toUInt8(0) AS quiet
+       dictGet('doom.dict_mapinfo', 'name', M) || ' start' AS msg, toUInt64(0) AS msg_tick, 0. AS ext, toUInt8(0) AS quiet,
+       CAST([], 'Array(Tuple(UInt16, Int16))') AS lt, toUInt64(0) AS mdseen, CAST([], 'Array(Tuple(UInt32, UInt64, UInt8))') AS sw,
+       toUInt8(greatest(1, least(5, joinGet('doom.player_live', 'skill', toUInt64({sess:UInt64}))))) AS skill, CAST([], 'Array(Tuple(UInt64, String, Float64, Float64))') AS psnd,
+       arrayMap(v -> toUInt8(v), dictGet('doom.dict_vis', 'vis', M * 65536 + sec)) AS seen,
+       CAST([], 'Array(Tuple(Float64, Float64, Float64, UInt8, DateTime64(3)))') AS tfog, toUInt8(0) AS crush
 FROM (SELECT session, M, dictGet('doom.dict_start', 'sector', M) AS sec, dictGet('doom.dict_map', 'floors', M) AS fl
       FROM (SELECT toUInt64({sess:UInt64}) AS session, toUInt64(if(joinGet('doom.player_live', 'exited', toUInt64({sess:UInt64})) = 2, dictGet('doom.dict_mapinfo', 'secret_map', toUInt64(joinGet('doom.player_live', 'map', toUInt64({sess:UInt64})))), dictGet('doom.dict_mapinfo', 'next_map', toUInt64(joinGet('doom.player_live', 'map', toUInt64({sess:UInt64})))))) AS M))
 WHERE M != 0 AND joinGet('doom.player_live', 'exited', session) != 0$doomsql$;
-INSERT INTO programs SELECT 'maps', $doomsql$SELECT map, name, next_map, secret_map, nsec FROM doom.mapinfo ORDER BY map$doomsql$;
+INSERT INTO programs SELECT 'maps', $doomsql$SELECT map, name, next_map, secret_map, nsec, dictGet('doom.dict_dstr', 'text', 'HUSTR_' || name) AS title FROM doom.mapinfo ORDER BY map$doomsql$;
 INSERT INTO programs SELECT 'state', $doomsql$SELECT joinGet('doom.player_live', 'tick', s) AS tick, round(joinGet('doom.player_live', 'x', s), 1) AS x,
        round(joinGet('doom.player_live', 'y', s), 1) AS y, joinGet('doom.player_live', 'z', s) AS z,
        positiveModulo(toInt64(round(joinGet('doom.player_live', 'angle', s) * 180 / pi())), 360) AS angle_deg,
        joinGet('doom.player_live', 'keys', s) AS keys, joinGet('doom.player_live', 'sector', s) AS sector,
        joinGet('doom.player_live', 'exited', s) AS exited, joinGet('doom.player_live', 'map', s) AS map,
        dictGet('doom.dict_mapinfo', 'name', toUInt64(map)) AS map_name, joinGet('doom.player_live', 'inv', s) AS inv,
-       length(joinGet('doom.player_live', 'picked', s)) AS items, length(dictGet('doom.dict_map', 'items', toUInt64(map))) AS items_total,
+       dictGet('doom.dict_dstr', 'text', 'HUSTR_' || map_name) AS title,
+       -- items %: only Doom's MF_COUNTITEM things (bonuses, soulsphere, powerups), on this skill
+       arrayCount(id -> dictGet('doom.dict_thing', 'type', toUInt64(map) * 65536 + id) IN (2013, 2014, 2015, 2022, 2023, 2024, 2025, 2026, 2045), joinGet('doom.player_live', 'picked', s)) AS items,
+       arrayCount(it -> bitAnd(it.5, multiIf(joinGet('doom.player_live', 'skill', s) <= 2, 1, joinGet('doom.player_live', 'skill', s) = 3, 2, 4)) != 0
+                        AND dictGet('doom.dict_thing', 'type', toUInt64(map) * 65536 + it.1) IN (2013, 2014, 2015, 2022, 2023, 2024, 2025, 2026, 2045), dictGet('doom.dict_map', 'items', toUInt64(map))) AS items_total,
        joinGet('doom.player_live', 'msg', s) AS msg, joinGet('doom.player_live', 'msg_tick', s) AS msg_tick,
        arraySum(arrayMap(m -> m.1 != 0, joinGet('doom.player_live', 'mv', s))) AS moving_sectors,
        round(hypot(joinGet('doom.player_live', 'momx', s), joinGet('doom.player_live', 'momy', s)), 2) AS speed,
@@ -613,10 +719,15 @@ INSERT INTO programs SELECT 'state', $doomsql$SELECT joinGet('doom.player_live',
        if(dictGet('doom.dict_weapon', 'ammo_t', toUInt64(greatest(1, wcur))) = 0, -1,
           joinGet('doom.mon_live', 'ammo', s)[dictGet('doom.dict_weapon', 'ammo_t', toUInt64(greatest(1, wcur)))]) AS ammo,
        joinGet('doom.mon_live', 'ammo', s) AS ammo_all, joinGet('doom.mon_live', 'weapons', s) AS weapons,
-       joinGet('doom.mon_live', 'kills', s) AS kills, length(dictGet('doom.dict_mon', 'types', toUInt64(map))) AS monsters,
+       joinGet('doom.mon_live', 'kills', s) AS kills, arrayCount((t, st_) -> t != 2035 AND st_ != 5, dictGet('doom.dict_mon', 'types', toUInt64(map)), joinGet('doom.mon_live', 'ms', s)) AS monsters,
+       joinGet('doom.player_live', 'skill', s) AS skill,
+       joinGet('doom.mon_live', 'snd', s) AS snd, joinGet('doom.player_live', 'psnd', s) AS psnd,
        arrayCount(x -> x IN (1, 2, 3), joinGet('doom.mon_live', 'ms', s)) AS awake,
        joinGet('doom.mon_live', 'dead', s) AS dead, joinGet('doom.mon_live', 'cmsg', s) AS cmsg, joinGet('doom.mon_live', 'mtick', s) AS mtick,
-       dateDiff('millisecond', joinGet('doom.mon_live', 'hurt_ts', s), now64(3)) AS hurt_ms
+       dateDiff('millisecond', joinGet('doom.mon_live', 'hurt_ts', s), now64(3)) AS hurt_ms,
+       joinGet('doom.mon_live', 'pw', s) AS pw, joinGet('doom.mon_live', 'mtick', s) AS mtick,
+       length(joinGet('doom.mon_live', 'secrets', s)) AS secrets,
+       arrayExists(l -> l.2 > joinGet('doom.player_live', 'mdseen', s), joinGet('doom.mon_live', 'mdoor', s)) OR joinGet('doom.mon_live', 'boss', s) > 0 AS pending, dictGet('doom.dict_mapstat', 'secrets', toUInt64(map)) AS secrets_total
 FROM (SELECT toUInt64({sess:UInt64}) AS s)$doomsql$;
 INSERT INTO programs SELECT 'sysinfo', $doomsql$SELECT version() AS version, toUInt32(getSetting('max_threads')) AS cores,
        (SELECT value FROM system.asynchronous_metrics WHERE metric = 'OSMemoryTotal') AS mem_total,
@@ -640,21 +751,127 @@ INSERT INTO programs SELECT 'metrics', $doomsql$SELECT
   (SELECT sum(total_bytes) FROM system.tables WHERE database = 'doom') AS doom_bytes,
   (SELECT sum(bytes_allocated) FROM system.dictionaries WHERE database = 'doom') AS dict_bytes$doomsql$;
 INSERT INTO programs SELECT 'palette', $doomsql$SELECT r, g, b FROM doom.palette ORDER BY idx$doomsql$;
+INSERT INTO programs SELECT 'palettes', $doomsql$SELECT r, g, b FROM doom.palettes ORDER BY pal, idx$doomsql$;
+INSERT INTO programs SELECT 'music', $doomsql$SELECT data FROM doom.lumps WHERE name = 'D_' || upper({song:String}) ORDER BY idx DESC LIMIT 1$doomsql$;
+INSERT INTO programs SELECT 'sfx', $doomsql$SELECT name, reinterpretAsUInt16(substring(data, 3, 2)) AS rate, substring(data, 25, greatest(0, toInt64(reinterpretAsUInt32(substring(data, 5, 4))) - 32)) AS pcm FROM doom.lumps WHERE name LIKE 'DS%' AND size > 8$doomsql$;
+INSERT INTO programs SELECT 'automap', $doomsql$SELECT toUInt32(sy * {W:UInt16} + sx) AS pix, col AS c FROM (
+  SELECT toInt32(round({W:UInt16} / 2 + (seg.1 + (seg.3 - seg.1) * k / n - px) / {scale:Float64})) AS sx,
+         toInt32(round({H:UInt16} / 2 - (seg.2 + (seg.4 - seg.2) * k / n - py) / {scale:Float64})) AS sy, seg.5 AS col
+  FROM (
+    SELECT seg, toUInt32(ceil(greatest(abs(seg.3 - seg.1), abs(seg.4 - seg.2)) / {scale:Float64})) + 1 AS n, px, py FROM (
+      SELECT arrayJoin(arrayConcat(
+          arrayFilter(l -> l.5 != 255, arrayMap(l -> (l.1, l.2, l.3, l.4,
+              toUInt8(multiIf(seen[l.5 + 1] = 1 OR seen[l.6 + 1] = 1, multiIf(l.7 IN (1, 4), 176, l.7 = 2, 64, l.7 = 3, 231, allmap, 96, 255), allmap AND l.7 != 5, 99, 255))),
+            dictGet('doom.dict_amap', 'lines', M))),
+          -- the player arrow (player_arrow in am_map.c, R = 8/7 x player radius), rotated by the view angle
+          arrayMap(a -> (px + (a.1 * cos(pa) - a.2 * sin(pa)), py + (a.1 * sin(pa) + a.2 * cos(pa)),
+                         px + (a.3 * cos(pa) - a.4 * sin(pa)), py + (a.3 * sin(pa) + a.4 * cos(pa)), toUInt8(209)),
+            arrayMap(t -> (t.1 * 18.3, t.2 * 18.3, t.3 * 18.3, t.4 * 18.3),
+              [(-0.875, 0, 1, 0), (1, 0, 0.5, 0.25), (1, 0, 0.5, -0.25), (-0.875, 0, -1.125, 0.125), (-0.875, 0, -1.125, -0.125),
+               (-0.625, 0, -0.875, 0.125), (-0.625, 0, -0.875, -0.125)])))) AS seg, px, py
+      FROM (SELECT toUInt64(joinGet('doom.player_live', 'map', s)) AS M, joinGet('doom.player_live', 'x', s) AS px, joinGet('doom.player_live', 'y', s) AS py,
+                   joinGet('doom.player_live', 'angle', s) AS pa, joinGet('doom.player_live', 'seen', s) AS seen,
+                   joinGet('doom.mon_live', 'pw', s)[5] > 0 AS allmap
+            FROM (SELECT toUInt64({sess:UInt64}) AS s))))
+  ARRAY JOIN range(n + 1) AS k)
+WHERE sx BETWEEN 0 AND {W:UInt16} - 1 AND sy BETWEEN 0 AND {H:UInt16} - 1$doomsql$;
+INSERT INTO programs SELECT 'menu', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT multiIf(
+    {menu:String} = 'main', arrayConcat([('M_DOOM', toInt32(94), toInt32(2))], arrayFilter(t -> t.1 != '', [('M_NGAME', toInt32(97), toInt32(64)), ('M_OPTION', toInt32(97), toInt32(80)), ('M_LOADG', toInt32(97), toInt32(96)), ('M_SAVEG', toInt32(97), toInt32(112)), ('M_RDTHIS', toInt32(97), toInt32(128)), ('M_QUITG', toInt32(97), toInt32(144))]), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(97 - 32), toInt32(64 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} = 'episode', arrayConcat([('M_EPISOD', toInt32(54), toInt32(38))], arrayFilter(t -> t.1 != '', [('M_EPI1', toInt32(48), toInt32(63)), ('M_EPI2', toInt32(48), toInt32(79)), ('M_EPI3', toInt32(48), toInt32(95)), ('M_EPI4', toInt32(48), toInt32(111))]), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(48 - 32), toInt32(63 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} = 'skill', arrayConcat([('M_NEWG', toInt32(96), toInt32(14)), ('M_SKILL', toInt32(54), toInt32(38))],
+                                          arrayFilter(t -> t.1 != '', [('M_JKILL', toInt32(48), toInt32(63)), ('M_ROUGH', toInt32(48), toInt32(79)), ('M_HURT', toInt32(48), toInt32(95)), ('M_ULTRA', toInt32(48), toInt32(111)), ('M_NMARE', toInt32(48), toInt32(127))]), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(48 - 32), toInt32(63 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} = 'options', arrayConcat([('M_OPTTTL', toInt32(108), toInt32(15))], arrayFilter(t -> t.1 != '', [('M_ENDGAM', toInt32(60), toInt32(37)), ('M_MESSG', toInt32(60), toInt32(53)), ('M_DETAIL', toInt32(60), toInt32(69)), ('M_SCRNSZ', toInt32(60), toInt32(85)), ('', toInt32(60), toInt32(101)), ('M_MSENS', toInt32(60), toInt32(117)), ('', toInt32(60), toInt32(133)), ('M_SVOL', toInt32(60), toInt32(149))]),
+                                            [(if({msgs:UInt8} = 1, 'M_MSGON', 'M_MSGOFF'), toInt32(180), toInt32(53)), ('M_GDHIGH', toInt32(235), toInt32(69))],
+                                            arrayConcat([('M_THERML', toInt32(60), toInt32(101))], arrayMap(i -> ('M_THERMM', toInt32(60 + 8 + 8 * i), toInt32(101)), range(9)), [('M_THERMR', toInt32(60 + 8 + 8 * 9), toInt32(101)), ('M_THERMO', toInt32(60 + 8 + 8 * (8)), toInt32(101))]), arrayConcat([('M_THERML', toInt32(60), toInt32(133))], arrayMap(i -> ('M_THERMM', toInt32(60 + 8 + 8 * i), toInt32(133)), range(10)), [('M_THERMR', toInt32(60 + 8 + 8 * 10), toInt32(133)), ('M_THERMO', toInt32(60 + 8 + 8 * (5)), toInt32(133))]), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(60 - 32), toInt32(37 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} = 'sound', arrayConcat([('M_SVOL', toInt32(60), toInt32(38))], arrayFilter(t -> t.1 != '', [('M_SFXVOL', toInt32(80), toInt32(64)), ('', toInt32(80), toInt32(80)), ('M_MUSVOL', toInt32(80), toInt32(96)), ('', toInt32(80), toInt32(112))]),
+                                          arrayConcat([('M_THERML', toInt32(80), toInt32(80))], arrayMap(i -> ('M_THERMM', toInt32(80 + 8 + 8 * i), toInt32(80)), range(16)), [('M_THERMR', toInt32(80 + 8 + 8 * 16), toInt32(80)), ('M_THERMO', toInt32(80 + 8 + 8 * ({sfxv:UInt8})), toInt32(80))]), arrayConcat([('M_THERML', toInt32(80), toInt32(112))], arrayMap(i -> ('M_THERMM', toInt32(80 + 8 + 8 * i), toInt32(112)), range(16)), [('M_THERMR', toInt32(80 + 8 + 8 * 16), toInt32(112)), ('M_THERMO', toInt32(80 + 8 + 8 * ({musv:UInt8})), toInt32(112))]), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(80 - 32), toInt32(64 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} IN ('load', 'save'), arrayConcat([(if({menu:String} = 'load', 'M_LOADG', 'M_SAVEG'), toInt32(72), toInt32(28))], arrayFlatten(arrayMap(i -> arrayConcat([('M_LSLEFT', toInt32(72), toInt32(61 + 16 * i))], arrayMap(j -> ('M_LSCNTR', toInt32(80 + 8 * j), toInt32(61 + 16 * i)), range(24)), [('M_LSRGHT', toInt32(272), toInt32(61 + 16 * i))]), range(6))),
+                                                    arrayFlatten(arrayMap((L, li) -> arrayMap(g -> g.1, arrayFilter(g -> g.2, arrayMap((c, x) -> (('STCFN' || leftPad(toString(c), 3, '0'), toInt32(if(0, 160 - intDiv(arraySum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), 2), 80) + x), toInt32(54 + 16 * (li - 1))), c >= 33 AND c < 96), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)), arrayMap((s_, w) -> s_ - w, arrayCumSum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L))))))), splitByChar(char(10), {slots:String}), arrayEnumerate(splitByChar(char(10), {slots:String})))), [('M_SKULL' || toString(1 + {skull:UInt8} % 2), toInt32(80 - 32), toInt32(54 - 5 + 16 * {cur:UInt8}))]),
+    {menu:String} = 'readthis', [('HELP1', toInt32(0), toInt32(0))],
+    {menu:String} = 'quit', arrayFlatten(arrayMap((L, li) -> arrayMap(g -> g.1, arrayFilter(g -> g.2, arrayMap((c, x) -> (('STCFN' || leftPad(toString(c), 3, '0'), toInt32(if(1, 160 - intDiv(arraySum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), 2), 0) + x), toInt32(100 - 4 * (length(splitByChar(char(10), dictGet('doom.dict_dstr', 'text', 'QUITMSG' || if({quit:UInt8} = 0, '', toString({quit:UInt8}))))) + 2) + 8 * (li - 1))), c >= 33 AND c < 96), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)), arrayMap((s_, w) -> s_ - w, arrayCumSum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L))))))), splitByChar(char(10), upper(dictGet('doom.dict_dstr', 'text', 'QUITMSG' || if({quit:UInt8} = 0, '', toString({quit:UInt8}))) || char(10) || char(10) || '(PRESS Y TO QUIT)')), arrayEnumerate(splitByChar(char(10), upper(dictGet('doom.dict_dstr', 'text', 'QUITMSG' || if({quit:UInt8} = 0, '', toString({quit:UInt8}))) || char(10) || char(10) || '(PRESS Y TO QUIT)'))))),
+    CAST([], 'Array(Tuple(String, Int32, Int32))')) AS pls FROM (SELECT 1)))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
+INSERT INTO programs SELECT 'hudtext', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT arrayFlatten(arrayMap((L, li) -> arrayMap(g -> g.1, arrayFilter(g -> g.2, arrayMap((c, x) -> (('STCFN' || leftPad(toString(c), 3, '0'), toInt32(if(0, 160 - intDiv(arraySum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), 2), 0) + x), toInt32(0 + 8 * (li - 1))), c >= 33 AND c < 96), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)), arrayMap((s_, w) -> s_ - w, arrayCumSum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)))), arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L))))))), splitByChar(char(10), upper({text:String})), arrayEnumerate(splitByChar(char(10), upper({text:String}))))) AS pls FROM (SELECT 1)))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
+INSERT INTO programs SELECT 'save_pl', $doomsql$INSERT INTO doom.saves_player SELECT {slot:String}, now64(3), * FROM doom.player_live WHERE session = {sess:UInt64}$doomsql$;
+INSERT INTO programs SELECT 'save_mon', $doomsql$INSERT INTO doom.saves_mon SELECT {slot:String}, now64(3), * FROM doom.mon_live WHERE session = {sess:UInt64}$doomsql$;
+INSERT INTO programs SELECT 'load_pl', $doomsql$INSERT INTO doom.player_live SELECT * EXCEPT (slot, saved_at) REPLACE (toUInt64({sess:UInt64}) AS session) FROM doom.saves_player WHERE slot = {slot:String} ORDER BY saved_at DESC LIMIT 1$doomsql$;
+INSERT INTO programs SELECT 'load_mon', $doomsql$INSERT INTO doom.mon_live SELECT * EXCEPT (slot, saved_at) REPLACE (toUInt64({sess:UInt64}) AS session) FROM doom.saves_mon WHERE slot = {slot:String} ORDER BY saved_at DESC LIMIT 1$doomsql$;
+INSERT INTO programs SELECT 'saves', $doomsql$SELECT slot, argMax(map, saved_at) AS map, max(saved_at) AS at FROM doom.saves_player WHERE startsWith(slot, {prefix:String}) GROUP BY slot ORDER BY slot$doomsql$;
+INSERT INTO programs SELECT 'wi_stats', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT arrayConcat([(if(e <= 3, 'WIMAP' || toString(e - 1), 'INTERPIC'), toInt32(0), toInt32(0)), ('WILV' || toString(e - 1) || toString(m - 1), toInt32((320 - dictGet('doom.dict_sbar', 'w', tuple('WILV' || toString(e - 1) || toString(m - 1)))) / 2), toInt32(2)),
+                    ('WIF', toInt32((320 - dictGet('doom.dict_sbar', 'w', tuple('WIF'))) / 2), toInt32(2 + 5 * dictGet('doom.dict_sbar', 'h', tuple('WILV' || toString(e - 1) || toString(m - 1))) / 4)),
+                    ('WIOSTK', toInt32(50), toInt32(50)), ('WIPCNT', toInt32(270), toInt32(50)),
+                    ('WIOSTI', toInt32(50), toInt32(50 + lh)), ('WIPCNT', toInt32(270), toInt32(50 + lh)),
+                    ('WISCRT2', toInt32(50), toInt32(50 + 2 * lh)), ('WIPCNT', toInt32(270), toInt32(50 + 2 * lh)),
+                    ('WITIME', toInt32(16), toInt32(168))],
+                   arrayMap(di -> ('WINUM' || toString(intDiv(kp, intExp10(di)) % 10), toInt32(270) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(50)), range(length(toString(kp)))), arrayMap(di -> ('WINUM' || toString(intDiv(ip, intExp10(di)) % 10), toInt32(270) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(50 + lh)), range(length(toString(ip)))), arrayMap(di -> ('WINUM' || toString(intDiv(sp, intExp10(di)) % 10), toInt32(270) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(50 + 2 * lh)), range(length(toString(sp)))), arrayConcat(arrayMap(di -> ('WINUM' || toString(intDiv((t) % 60, intExp10(di)) % 10), toInt32(144) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(168)), range(2)), [('WICOLON', toInt32(144) - 2 * toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WICOLON'))), toInt32(168))], if((t) >= 60, arrayMap(di -> ('WINUM' || toString(intDiv(intDiv(t, 60), intExp10(di)) % 10), toInt32((toInt32(144) - 2 * toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WICOLON'))))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(168)), range(length(toString(intDiv(t, 60))))), [])),
+                   if(e <= 3, arrayConcat([('WIPAR', toInt32(176), toInt32(168))], arrayConcat(arrayMap(di -> ('WINUM' || toString(intDiv(([[30, 75, 120, 90, 165, 180, 180, 30, 165], [90, 90, 90, 120, 90, 360, 240, 30, 170], [90, 45, 90, 150, 90, 90, 165, 30, 135]][e][m]) % 60, intExp10(di)) % 10), toInt32(304) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(168)), range(2)), [('WICOLON', toInt32(304) - 2 * toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WICOLON'))), toInt32(168))], if(([[30, 75, 120, 90, 165, 180, 180, 30, 165], [90, 90, 90, 120, 90, 360, 240, 30, 170], [90, 45, 90, 150, 90, 90, 165, 30, 135]][e][m]) >= 60, arrayMap(di -> ('WINUM' || toString(intDiv(intDiv([[30, 75, 120, 90, 165, 180, 180, 30, 165], [90, 90, 90, 120, 90, 360, 240, 30, 170], [90, 45, 90, 150, 90, 90, 165, 30, 135]][e][m], 60), intExp10(di)) % 10), toInt32((toInt32(304) - 2 * toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WICOLON'))))) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('WINUM0'))) * (di + 1), toInt32(168)), range(length(toString(intDiv([[30, 75, 120, 90, 165, 180, 180, 30, 165], [90, 90, 90, 120, 90, 360, 240, 30, 170], [90, 45, 90, 150, 90, 90, 165, 30, 135]][e][m], 60))))), []))), [])) AS pls FROM (SELECT s, M, intDiv(M - 1, 9) + 1 AS e, (M - 1) % 9 + 1 AS m, intDiv(toUInt64(joinGet('doom.player_live', 'tick', s)), 35) AS t, toInt32(3 * dictGet('doom.dict_sbar', 'h', tuple('WINUM0')) / 2) AS lh,
+       if({monsters:UInt32} = 0, 100, intDiv(100 * {kills:UInt32}, {monsters:UInt32})) AS kp, if({items_total:UInt32} = 0, 100, intDiv(100 * {items:UInt32}, {items_total:UInt32})) AS ip,
+       if({secrets_total:UInt32} = 0, 100, intDiv(100 * {secrets:UInt32}, {secrets_total:UInt32})) AS sp
+FROM (SELECT toUInt64({sess:UInt64}) AS s, toUInt64(joinGet('doom.player_live', 'map', s)) AS M))))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
+INSERT INTO programs SELECT 'wi_enter', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT arrayConcat([(if(e <= 3, 'WIMAP' || toString(e - 1), 'INTERPIC'), toInt32(0), toInt32(0))],
+                   -- splats on the levels already played this episode, 'you are here' on the next one (episodes 1–3)
+                   if(e <= 3, arrayMap(k -> ('WISPLAT', toInt32([[(185, 164), (148, 143), (69, 122), (209, 102), (116, 89), (166, 55), (71, 56), (135, 29), (71, 24)], [(254, 25), (97, 50), (188, 64), (128, 78), (214, 92), (133, 130), (208, 136), (148, 140), (235, 158)], [(156, 168), (48, 154), (174, 95), (265, 75), (130, 48), (279, 23), (198, 48), (140, 25), (281, 136)]][e][k].1), toInt32([[(185, 164), (148, 143), (69, 122), (209, 102), (116, 89), (166, 55), (71, 56), (135, 29), (71, 24)], [(254, 25), (97, 50), (188, 64), (128, 78), (214, 92), (133, 130), (208, 136), (148, 140), (235, 158)], [(156, 168), (48, 154), (174, 95), (265, 75), (130, 48), (279, 23), (198, 48), (140, 25), (281, 136)]][e][k].2)), arrayFilter(k -> k <= m AND (k != 9 OR m = 9), range(1, 10))), []),
+                   if(e <= 3 AND nm >= 1 AND ne = e, [('WIURH0', toInt32([[(185, 164), (148, 143), (69, 122), (209, 102), (116, 89), (166, 55), (71, 56), (135, 29), (71, 24)], [(254, 25), (97, 50), (188, 64), (128, 78), (214, 92), (133, 130), (208, 136), (148, 140), (235, 158)], [(156, 168), (48, 154), (174, 95), (265, 75), (130, 48), (279, 23), (198, 48), (140, 25), (281, 136)]][e][nm].1), toInt32([[(185, 164), (148, 143), (69, 122), (209, 102), (116, 89), (166, 55), (71, 56), (135, 29), (71, 24)], [(254, 25), (97, 50), (188, 64), (128, 78), (214, 92), (133, 130), (208, 136), (148, 140), (235, 158)], [(156, 168), (48, 154), (174, 95), (265, 75), (130, 48), (279, 23), (198, 48), (140, 25), (281, 136)]][e][nm].2))], []),
+                   [('WIENTER', toInt32((320 - dictGet('doom.dict_sbar', 'w', tuple('WIENTER'))) / 2), toInt32(2)), ('WILV' || toString(ne - 1) || toString(nm - 1), toInt32((320 - dictGet('doom.dict_sbar', 'w', tuple('WILV' || toString(ne - 1) || toString(nm - 1)))) / 2), toInt32(2 + 5 * dictGet('doom.dict_sbar', 'h', tuple('WIENTER')) / 4))]) AS pls FROM (SELECT s, M, intDiv(M - 1, 9) + 1 AS e, (M - 1) % 9 + 1 AS m, toUInt64({next:UInt8}) AS nx, intDiv(nx - 1, 9) + 1 AS ne, (nx - 1) % 9 + 1 AS nm
+FROM (SELECT toUInt64({sess:UInt64}) AS s, toUInt64(joinGet('doom.player_live', 'map', s)) AS M))))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
+INSERT INTO programs SELECT 'finale_text', $doomsql$SELECT pix, c FROM (
+  SELECT 0 AS o, toUInt32(y * 320 + x) AS pix, dictGetUInt8('doom.dict_texel', 'c', dictGet('doom.dict_finbg', 'base', toUInt64({e:UInt8})) + (x % 64) * 64 + y % 64) AS c
+  FROM (SELECT number % 320 AS x, intDiv(number, 320) AS y FROM numbers(64000))
+  UNION ALL
+  SELECT 1, pix, c FROM (SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT arrayFlatten(arrayMap((L, li, off) -> arrayMap(cw -> cw.1,
+        arrayFilter(cw -> cw.2,
+          arrayMap((c, x, k) -> (('STCFN' || leftPad(toString(c), 3, '0'), toInt32(x), toInt32(10 + 11 * (li - 1))), c >= 33 AND c < 96 AND off + k <= {n:UInt32}),
+                   arrayMap(ch -> toUInt32(reinterpretAsUInt8(ch)), splitByString('', L)) AS cs,
+                   arrayMap((sum_, w) -> 10 + sum_ - w, arrayCumSum(arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), cs)) AS sums,
+                            arrayMap(c -> if(c >= 33 AND c < 96, toInt32(dictGet('doom.dict_sbar', 'w', tuple('STCFN' || leftPad(toString(c), 3, '0')))), 4), cs)),
+                   arrayEnumerate(cs)))),
+      lines, arrayEnumerate(lines), arrayMap(i -> arraySum(arrayMap(l -> length(l) + 1, arraySlice(lines, 1, i - 1))), arrayEnumerate(lines)))) AS pls FROM (SELECT splitByChar(char(10), upper(dictGet('doom.dict_dstr', 'text', 'E' || toString({e:UInt8}) || 'TEXT'))) AS lines)))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord))
+ORDER BY o$doomsql$;
+INSERT INTO programs SELECT 'finale_pic', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT [(multiIf({e:UInt8} = 1, 'CREDIT', {e:UInt8} = 2, 'VICTORY2', {e:UInt8} = 3, 'PFUB1', 'ENDPIC'), toInt32(0), toInt32(0))] AS pls FROM (SELECT 1)))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
+INSERT INTO programs SELECT 'title', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
+FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (SELECT [('TITLEPIC', toInt32(0), toInt32(0))] AS pls FROM (SELECT 1)))
+ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
+WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 199
+ORDER BY ord$doomsql$;
 INSERT INTO programs SELECT 'stbar', $doomsql$SELECT toUInt32((pl.3 + p.2) * 320 + pl.2 + p.1) AS pix, p.3 AS c
 FROM (SELECT arrayJoin(arrayEnumerate(pls)) AS ord, pls[ord] AS pl FROM (
   SELECT arrayConcat([('STBAR', toInt32(0), toInt32(0)), ('STARMS', 104, 0)],
            if(at = 0, [], arrayMap(di -> ('STTNUM' || toString(intDiv(toUInt32(greatest(0, ammo[at])), intExp10(di)) % 10), toInt32(44) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STTNUM0'))) * (di + 1), toInt32(3)), range(length(toString(toUInt32(greatest(0, ammo[at]))))))),
            arrayMap(di -> ('STTNUM' || toString(intDiv(h, intExp10(di)) % 10), toInt32(90) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STTNUM0'))) * (di + 1), toInt32(3)), range(length(toString(h)))), [('STTPRCNT', 90, 3)],
            arrayMap(i -> (if(bitTest(weapons, i + 2), 'STYSNUM', 'STGNUM') || toString(i + 2), toInt32(111 + (i % 3) * 12), toInt32(4 + intDiv(i, 3) * 10)), range(6)),
-           [(multiIf(h = 0, 'STFDEAD0', {ouch:UInt8} = 1, 'STFOUCH' || toString(pain), 'STFST' || toString(pain) || toString({look:UInt8} % 3)), 143, 0)],
+           [(multiIf(h = 0, 'STFDEAD0', god, 'STFGOD0', {ouch:UInt8} = 1, 'STFOUCH' || toString(pain), 'STFST' || toString(pain) || toString({look:UInt8} % 3)), 143, 0)],
            arrayMap(di -> ('STTNUM' || toString(intDiv(ar, intExp10(di)) % 10), toInt32(221) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STTNUM0'))) * (di + 1), toInt32(3)), range(length(toString(ar)))), [('STTPRCNT', 221, 3)],
            arrayMap(i -> ('STKEYS' || toString(i), 239, toInt32(3 + i * 10)), arrayFilter(i -> bitTest(inv, i), range(3))),
            arrayFlatten(arrayMap(i -> arrayConcat(arrayMap(di -> ('STYSNUM' || toString(intDiv(toUInt32(greatest(0, ammo[i + 1])), intExp10(di)) % 10), toInt32(288) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STYSNUM0'))) * (di + 1), toInt32(toInt32(5 + i * 6))), range(length(toString(toUInt32(greatest(0, ammo[i + 1])))))),
-                                                  arrayMap(di -> ('STYSNUM' || toString(intDiv([200, 50, 50, 300][i + 1], intExp10(di)) % 10), toInt32(314) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STYSNUM0'))) * (di + 1), toInt32(toInt32(5 + i * 6))), range(length(toString([200, 50, 50, 300][i + 1]))))), range(4)))) AS pls
+                                                  arrayMap(di -> ('STYSNUM' || toString(intDiv([200, 50, 50, 300][i + 1] * if(bitTest(weapons, 0), 2, 1), intExp10(di)) % 10), toInt32(314) - toInt32(dictGet('doom.dict_sbar', 'w', tuple('STYSNUM0'))) * (di + 1), toInt32(toInt32(5 + i * 6))), range(length(toString([200, 50, 50, 300][i + 1] * if(bitTest(weapons, 0), 2, 1)))))), range(4)))) AS pls
   FROM (SELECT toUInt32(greatest(0, joinGet('doom.mon_live', 'health', s))) AS h, toUInt32(greatest(0, joinGet('doom.mon_live', 'armor', s))) AS ar,
                joinGet('doom.mon_live', 'ammo', s) AS ammo, joinGet('doom.mon_live', 'weapons', s) AS weapons,
                dictGet('doom.dict_weapon', 'ammo_t', toUInt64(greatest(1, joinGet('doom.mon_live', 'wcur', s)))) AS at,
-               joinGet('doom.player_live', 'inv', s) AS inv, least(4, intDiv((100 - least(100, h)) * 5, 101)) AS pain
+               joinGet('doom.player_live', 'inv', s) AS inv, least(4, intDiv((100 - least(100, h)) * 5, 101)) AS pain,
+               joinGet('doom.mon_live', 'pw', s)[1] > joinGet('doom.mon_live', 'mtick', s) AS god
         FROM (SELECT toUInt64({sess:UInt64}) AS s))))
 ARRAY JOIN dictGet('doom.dict_sbar', 'px', tuple(pl.1)) AS p
 WHERE pl.2 + p.1 BETWEEN 0 AND 319 AND pl.3 + p.2 BETWEEN 0 AND 31

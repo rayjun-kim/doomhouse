@@ -6,7 +6,7 @@
 --       (heights are read from the state arrays at render time, so textures move with doors and lifts like in Doom)
 DROP TABLE IF EXISTS sides_hot;
 CREATE TABLE sides_hot ENGINE = MergeTree ORDER BY map AS
-SELECT map, x1, y1, x2, y2, len, two_sided, both_sky, xoff, scroll, flat_startmap, wall_startmap,
+SELECT map, toUInt32(id) AS lid, x1, y1, x2, y2, len, two_sided, both_sky, xoff, scroll, flat_startmap, wall_startmap,   -- lid: line id (switch textures)
        toUInt16(n_sec + 1) AS ni, toUInt16(if(two_sided, r_sec + 1, n_sec + 1)) AS ri,
        CAST([
          (if(n_sky, 5, 0), if(n_sky, sky_w, 64), if(n_sky, sky_h, 64), if(n_sky, sky_b, ce_b), 1, 0.),

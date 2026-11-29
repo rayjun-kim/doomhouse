@@ -14,7 +14,7 @@ def ch(conn, sql, params={}, settings={}):
     return b
 c0 = http.client.HTTPConnection(host, int(port))
 P = {l['name']: l['sql'] for l in map(json.loads, ch(c0, "SELECT name, sql FROM doom.programs FORMAT JSONEachRow").decode().strip().split('\n'))}
-sess = random.randint(1, 2**40); ch(c0, P['new_game'], {'sess': sess, 'map': MAP}, {'async_insert': 0}); ch(c0, P['mon_init'], {'sess': sess}, {'async_insert': 0})
+sess = random.randint(1, 2**40); ch(c0, P['new_game'], {'sess': sess, 'map': MAP, 'skill': 3}, {'async_insert': 0}); ch(c0, P['mon_init'], {'sess': sess}, {'async_insert': 0})
 stop = [False]; quiet = [False]; light = [0]; flat, tlat, frames, ticks = [], [], [0], [0]; lock = threading.Lock()
 def render_worker():
     c = http.client.HTTPConnection(host, int(port)); nxt = time.perf_counter()

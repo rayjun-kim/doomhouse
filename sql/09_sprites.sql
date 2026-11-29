@@ -31,18 +31,21 @@ ARRAY JOIN arrayFilter(x -> x.1 != '', [(substring(name, 5, 1), substring(name, 
 WHERE idx > (SELECT idx FROM lumps WHERE name = 'S_START') AND idx < (SELECT idx FROM lumps WHERE name = 'S_END')
   AND length(name) >= 6;
 
--- Only the lumps we need: (name, frame) used by map things + monster walk ×2, attack, pain, corpse + 8 weapons (ready A, firing B)
+-- Only the lumps we need: (name, frame) used by map things + monster walk ×2, attack, pain, corpse + the 8 weapons (all frames A–D)
+--   and their muzzle flashes (flash = 1: PISF, SHTF, CHGF, MISF, PLSF, BFGF; the fist and the chainsaw have none)
 DROP TABLE IF EXISTS weapon_spr;
-CREATE TABLE weapon_spr (w UInt8, prefix String) ENGINE = MergeTree ORDER BY w;
-INSERT INTO weapon_spr VALUES (1, 'PUNG'), (2, 'PISG'), (3, 'SHTG'), (4, 'CHGG'), (5, 'MISG'), (6, 'PLSG'), (7, 'BFGG'), (8, 'SAWG');
+CREATE TABLE weapon_spr (w UInt8, prefix String, flash UInt8) ENGINE = MergeTree ORDER BY w;
+INSERT INTO weapon_spr VALUES (1, 'PUNG', 0), (2, 'PISG', 0), (3, 'SHTG', 0), (4, 'CHGG', 0), (5, 'MISG', 0), (6, 'PLSG', 0), (7, 'BFGG', 0), (8, 'SAWG', 0),
+                              (2, 'PISF', 1), (3, 'SHTF', 1), (4, 'CHGF', 1), (5, 'MISF', 1), (6, 'PLSF', 1), (7, 'BFGF', 1);
 DROP TABLE IF EXISTS spr_needed;
 CREATE TABLE spr_needed ENGINE = MergeTree ORDER BY lump AS
 SELECT DISTINCT f.lump AS lump
 FROM spr_frames f
 WHERE (f.prefix, f.frame) IN (SELECT prefix, frame FROM thing_sprite_map WHERE type IN (SELECT type FROM things))
    OR (f.prefix, f.frame) IN (SELECT prefix, arrayJoin(['A', 'B', f_att, f_pain, f_dead]) FROM mtype)
-   OR (f.prefix, f.frame) IN (SELECT prefix, arrayJoin(['A', 'B']) FROM weapon_spr)
-   OR (f.prefix, f.frame) IN (('PUFF', 'A'), ('PUFF', 'B'), ('PUFF', 'C'), ('PUFF', 'D'), ('BLUD', 'A'), ('BLUD', 'B'), ('BLUD', 'C'), ('CLIP', 'A'), ('SHOT', 'A'));
+   OR (f.prefix, f.frame) IN (SELECT prefix, arrayJoin(['A', 'B', 'C', 'D']) FROM weapon_spr)
+   OR (f.prefix, f.frame) IN (('PUFF', 'A'), ('PUFF', 'B'), ('PUFF', 'C'), ('PUFF', 'D'), ('BLUD', 'A'), ('BLUD', 'B'), ('BLUD', 'C'), ('CLIP', 'A'), ('SHOT', 'A'))
+   OR f.prefix IN ('BAL1', 'BAL2', 'BAL7', 'MISL', 'PLSS', 'PLSE', 'BFS1', 'BFE1', 'BEXP', 'TFOG');
 
 -- Patch bytes → Dictionary (key = index * 65536 + offset), patch header, post chain decoding (same approach as 03)
 DROP DICTIONARY IF EXISTS dict_sprbytes;
@@ -119,11 +122,12 @@ FROM (SELECT prefix, frame, groupArray((rot, flip, lump)) AS fr FROM spr_frames 
 DROP TABLE IF EXISTS things_vis;
 CREATE TABLE things_vis ENGINE = MergeTree ORDER BY (map, tid) AS
 WITH byp AS (SELECT prefix, groupArray((frame, rots)) AS fs FROM spr_rots GROUP BY prefix)
-SELECT t.map AS map, toUInt32(t.id) AS tid, t.x AS x, t.y AS y, t.angle * pi() / 180 AS ta, t.type AS type,
+SELECT t.map AS map, toUInt32(t.id) AS tid, t.x AS x, t.y AS y, t.angle * pi() / 180 AS ta, t.type AS type, toUInt8(bitAnd(t.flags, 7)) AS skf,
        toUInt16(ts.sector + 1) AS si,
        dictGetInt16('doom.dict_sector', 'light', toUInt64(t.map) * 65536 + ts.sector) AS light,
        ifNull(md.mi, 0) AS mi,
-       arrayMap(L -> if(empty(arrayFirst(q -> q.1 = L, b.fs).2), arrayFirst(q -> q.1 = m.frame, b.fs).2, arrayFirst(q -> q.1 = L, b.fs).2),
+       arrayMap(L -> if(L = '-', CAST([], 'Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64))'),   -- '-' = nothing (exploded barrel)
+                        if(empty(arrayFirst(q -> q.1 = L, b.fs).2), arrayFirst(q -> q.1 = m.frame, b.fs).2, arrayFirst(q -> q.1 = L, b.fs).2)),
                 if(md.mi > 0, [m.frame, 'B', mt.f_att, mt.f_pain, mt.f_dead], [m.frame])) AS rotset
 FROM things t
 JOIN thing_sec ts ON ts.map = t.map AND ts.id = t.id
@@ -131,56 +135,76 @@ JOIN thing_sprite_map m ON m.type = t.type
 JOIN byp b ON b.prefix = m.prefix
 LEFT JOIN mon_def md ON md.map = t.map AND md.tid = t.id
 LEFT JOIN mtype mt ON mt.type = toUInt64(t.type)
-WHERE bitAnd(t.flags, 2) != 0 AND bitAnd(t.flags, 16) = 0 AND notEmpty(arrayFirst(q -> q.1 = m.frame, b.fs).2)
+WHERE bitAnd(t.flags, 7) != 0 AND bitAnd(t.flags, 16) = 0 AND notEmpty(arrayFirst(q -> q.1 = m.frame, b.fs).2)
 SETTINGS join_use_nulls = 0;
 
 -- ── Render object table: walls (kind 0) + sprites (kind 1) + first-person weapon (kind 2) in one table ──
 -- Sprites are treated as 'billboard segments that always face the viewer', so they go through the same ray-intersection and occlusion pipeline as walls.
 -- (a UNION/GROUP BY z-buffer added +40 ms of query analysis per frame, so all sources are one table)
 -- map: map number (weapons use 0 = all maps), tid: thing number (hide picked items), mi: monster number (position and state come from the combat state),
--- wsel: weapon row selector = weapon number × 2 + firing, scroll: sideways scrolling wall (special 48), hw: sprite half width
+-- wsel: weapon row selector = weapon number (1–8), or 16 + weapon number for its muzzle flash; rotset = frames A–D (a missing letter falls back to A), scroll: sideways scrolling wall (special 48), hw: sprite half width
+-- mslot/mkind: missile slot (1–32, index into mon_live.mis) and the missile kind this row draws; rotset = [flight A, flight B, explosion frames…]
 -- dr: dropped item slot (1–64, index into the session's mon_live.drops array). rotset = [clip CLIP A, shotgun SHOT A]
 -- kind 3 = grate: placed on a line like a wall (front side only), one template (8, w, h, dictionary base, reference 5 lower ceiling / 6 higher floor, offset)
 -- fx: hit effect slot (1–8, index into the session's mon_live.fx array). rotset of effect rows = [puff PUFF A–D, blood BLUD C·B·A] (original animation order)
 DROP TABLE IF EXISTS render_objs;
 CREATE TABLE render_objs ENGINE = MergeTree ORDER BY (map, kind) AS
-SELECT map, toUInt8(0) AS kind, toUInt32(0) AS tid, toUInt32(0) AS mi, toUInt8(0) AS wsel, x1, y1, x2, y2, len, two_sided, both_sky, xoff, scroll,
+SELECT map, toUInt8(0) AS kind, lid AS tid, toUInt32(0) AS mi,   -- walls carry their line id in tid (switch textures)
+       toUInt8(0) AS wsel, x1, y1, x2, y2, len, two_sided, both_sky, xoff, scroll,
        flat_startmap, wall_startmap, ni, ri, tpl,
-       CAST([], 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))') AS rotset, 0. AS ta, 0. AS hw, toUInt8(0) AS fx, toUInt8(0) AS dr
+       CAST([], 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))') AS rotset, 0. AS ta, 0. AS hw, toUInt8(0) AS fx, toUInt8(0) AS dr, toUInt8(0) AS mslot, toUInt8(0) AS mkind
 FROM sides_hot
 UNION ALL
-SELECT map, 1, tid, mi, 0, x, y, x, y, 0., true, false, 0., false, 0, (15 - least(15, greatest(0, intDiv(light, 16)))) * 4, si, si,
+SELECT map, 1, tid, mi, toUInt8(skf + if(type = 58, 8, 0)), x, y, x, y, 0., true, false, 0., false, 0, (15 - least(15, greatest(0, intDiv(light, 16)))) * 4, si, si,   -- wsel: skill bits (1 2 4) + 8 spectre (fuzz)
        CAST([], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
        CAST(rotset, 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), ta,
        -- for the screen column range: the edge farthest from the centre over all frames (mirrored frames included)
-       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), rotset)) + 2, toUInt8(0), toUInt8(0)
+       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), rotset)) + 2, toUInt8(0), toUInt8(0), toUInt8(0), toUInt8(0)
 FROM things_vis
 UNION ALL
-SELECT 0, 2, 0, 0, toUInt8(w.w * 2 + if(r.frame = 'B', 1, 0)), 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
+SELECT 0, 2, 0, 0, toUInt8(w + flash * 16), 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
        CAST([], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
-       CAST([arrayMap(i -> r.rots[1], range(8))], 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0., 0., toUInt8(0), toUInt8(0)
-FROM weapon_spr w JOIN spr_rots r ON r.prefix = w.prefix
-WHERE r.frame IN ('A', 'B')
+       CAST(arrayMap(L -> arrayMap(i -> if(empty(arrayFirst(q -> q.1 = L, fs).2), arrayFirst(q -> q.1 = 'A', fs).2, arrayFirst(q -> q.1 = L, fs).2)[1], range(8)),
+                     ['A', 'B', 'C', 'D']), 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0., 0., toUInt8(0), toUInt8(0), toUInt8(0), toUInt8(0)
+FROM (SELECT w.w AS w, w.flash AS flash, groupArray((r.frame, r.rots)) AS fs FROM weapon_spr w JOIN spr_rots r ON r.prefix = w.prefix GROUP BY w.w, w.flash)
 UNION ALL
-SELECT 0, 1, 4294967295, 0, 0, 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
+SELECT 0, 1, 4294967295, 0, 7, 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
        CAST([], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
        CAST(fr, 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0.,
-       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), fr)) + 2, toUInt8(slot), toUInt8(0)
-FROM (SELECT arrayMap(k -> arrayFirst(q -> q.1 = k, rs).2, [('PUFF', 'A'), ('PUFF', 'B'), ('PUFF', 'C'), ('PUFF', 'D'), ('BLUD', 'C'), ('BLUD', 'B'), ('BLUD', 'A')]) AS fr
-      FROM (SELECT groupArray(((prefix, frame), rots)) AS rs FROM spr_rots WHERE prefix IN ('PUFF', 'BLUD')))
-ARRAY JOIN range(1, 9) AS slot
+       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), fr)) + 2, toUInt8(slot), toUInt8(0), toUInt8(0), toUInt8(0)
+FROM (SELECT arrayMap(k -> arrayFirst(q -> q.1 = k, rs).2, [('PUFF', 'A'), ('PUFF', 'B'), ('PUFF', 'C'), ('PUFF', 'D'), ('BLUD', 'C'), ('BLUD', 'B'), ('BLUD', 'A'),
+                                                                  ('TFOG', 'A'), ('TFOG', 'B'), ('TFOG', 'C'), ('TFOG', 'D'), ('TFOG', 'E'), ('TFOG', 'F'), ('TFOG', 'G'), ('TFOG', 'H'), ('TFOG', 'I'), ('TFOG', 'J')]) AS fr
+      FROM (SELECT groupArray(((prefix, frame), rots)) AS rs FROM spr_rots WHERE prefix IN ('PUFF', 'BLUD', 'TFOG')))
+ARRAY JOIN range(1, 13) AS slot
 UNION ALL
 SELECT s.map, 3, 0, 0, 0, s.x1, s.y1, s.x2, s.y2, s.len, true, false, s.xoff, s.scroll, s.flat_startmap, s.wall_startmap,
        toUInt16(s.n_sec + 1), toUInt16(s.r_sec + 1),
        CAST([(8, s.mi_w, s.mi_h, m.mbase, if(s.lpeg, 6, 5), if(s.lpeg, s.mi_h, 0) + s.yoff)], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
-       CAST([], 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0., 0., toUInt8(0), toUInt8(0)
+       CAST([], 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0., 0., toUInt8(0), toUInt8(0), toUInt8(0), toUInt8(0)
 FROM sides s JOIN masked_tex m ON m.tid = s.t_mid
 WHERE s.two_sided AND s.mi_w > 0
 UNION ALL
-SELECT 0, 1, 4294967295, 0, 0, 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
+SELECT 0, 1, 4294967295, 0, 7, 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
        CAST([], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
        CAST(fr, 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0.,
-       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), fr)) + 2, toUInt8(0), toUInt8(slot)
+       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), fr)) + 2, toUInt8(0), toUInt8(slot), toUInt8(0), toUInt8(0)
 FROM (SELECT arrayMap(k -> arrayFirst(q -> q.1 = k, rs).2, [('CLIP', 'A'), ('SHOT', 'A')]) AS fr
       FROM (SELECT groupArray(((prefix, frame), rots)) AS rs FROM spr_rots WHERE prefix IN ('CLIP', 'SHOT')))
-ARRAY JOIN range(1, 65) AS slot;
+ARRAY JOIN range(1, 65) AS slot
+UNION ALL
+-- missiles: 32 slots × 7 kinds; each row only draws when the slot holds a missile of its kind
+SELECT 0, 1, 4294967295, 0, 7, 0., 0., 0., 0., 0., true, false, 0., false, 0, 0, 1, 1,
+       CAST([], 'Array(Tuple(UInt8, UInt32, UInt32, UInt64, UInt8, Float64))'),
+       CAST(fr, 'Array(Array(Tuple(UInt64, UInt8, UInt32, UInt32, Int16, Int16, UInt64)))'), 0.,
+       arrayMax(arrayMap(f -> arrayMax(arrayMap(q -> greatest(toFloat64(q.5), toFloat64(q.3) - q.5), f)), fr)) + 2, toUInt8(0), toUInt8(0), toUInt8(slot), toUInt8(k)
+FROM (SELECT k, arrayFilter(f -> notEmpty(f), arrayMap(n -> arrayFirst(q -> q.1 = n, rs).2, names)) AS fr
+      FROM (SELECT groupArray(((prefix, frame), rots)) AS rs FROM spr_rots WHERE prefix IN ('BAL1', 'BAL2', 'BAL7', 'MISL', 'PLSS', 'PLSE', 'BFS1', 'BFE1', 'BEXP'))
+      ARRAY JOIN [1, 2, 3, 4, 5, 6, 7] AS k,
+                 [[('BAL1', 'A'), ('BAL1', 'B'), ('BAL1', 'C'), ('BAL1', 'D'), ('BAL1', 'E')],
+                  [('BAL2', 'A'), ('BAL2', 'B'), ('BAL2', 'C'), ('BAL2', 'D'), ('BAL2', 'E')],
+                  [('BAL7', 'A'), ('BAL7', 'B'), ('BAL7', 'C'), ('BAL7', 'D'), ('BAL7', 'E')],
+                  [('MISL', 'A'), ('MISL', 'A'), ('MISL', 'B'), ('MISL', 'C'), ('MISL', 'D')],
+                  [('PLSS', 'A'), ('PLSS', 'B'), ('PLSE', 'A'), ('PLSE', 'B'), ('PLSE', 'C'), ('PLSE', 'D'), ('PLSE', 'E')],
+                  [('BFS1', 'A'), ('BFS1', 'B'), ('BFE1', 'A'), ('BFE1', 'B'), ('BFE1', 'C'), ('BFE1', 'D'), ('BFE1', 'E'), ('BFE1', 'F')],
+                  [('BEXP', 'A'), ('BEXP', 'A'), ('BEXP', 'A'), ('BEXP', 'B'), ('BEXP', 'C'), ('BEXP', 'D'), ('BEXP', 'E')]] AS names)
+ARRAY JOIN range(1, 33) AS slot;

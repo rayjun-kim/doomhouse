@@ -42,3 +42,17 @@ FROM colormap;
 CREATE DICTIONARY dict_shade (key UInt64, rgba String)
 PRIMARY KEY key SOURCE(CLICKHOUSE(TABLE 'shade' DB 'doom'))
 LAYOUT(FLAT()) LIFETIME(0);
+
+-- Freedoom's own strings (pickup and door messages, level names, episode endings) from the DEHACKED lump's [STRINGS] section (BEX format):
+--   KEY = value, a trailing backslash continues the value on the next line, and \n is a newline
+DROP DICTIONARY IF EXISTS dict_dstr;
+DROP TABLE IF EXISTS dstrings;
+CREATE TABLE dstrings ENGINE = MergeTree ORDER BY key AS
+WITH replaceRegexpAll(assumeNotNull((SELECT data FROM lumps WHERE name = 'DEHACKED')), '\\\\\r?\n[ \t]*', '') AS d,
+     substring(d, position(d, '\n[STRINGS]') + 10) AS rest,   -- the header line (the word also appears in a comment above it)
+     substring(rest, 1, if(position(rest, '\n[') > 0, position(rest, '\n['), length(rest))) AS sec
+SELECT m[1] AS key, replaceAll(trimRight(m[2]), '\\n', '\n') AS text
+FROM (SELECT extractAllGroups(line, '^([A-Z0-9_]+)\\s*=\\s*(.*)$')[1] AS m FROM (SELECT arrayJoin(splitByChar('\n', replaceAll(sec, '\r', ''))) AS line))
+WHERE length(m) = 2;
+CREATE DICTIONARY dict_dstr (key String, text String DEFAULT '') PRIMARY KEY key
+SOURCE(CLICKHOUSE(TABLE 'dstrings' DB 'doom')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0);
