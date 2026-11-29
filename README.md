@@ -12,13 +12,6 @@ It plays all 36 maps of [Freedoom: Phase 1](https://freedoom.github.io/) (E1M1�
 
 ![Playing E1M1 in the web page: every frame, the status bar and the game logic come from ClickHouse queries (320×200, 6-core Docker VM)](docs/gameplay.gif)
 
-| | |
-|---|---|
-| ![Grates and fences are transparent mid-textures](docs/grates.png) | ![Blood when a shot hits](docs/combat.png) |
-| Masked mid-textures (grates and fences) let you see what is behind them | Hits show Doom's blood and bullet puffs |
-| ![A shotgun guy dropped his shotgun](docs/drop.png) | ![All 36 maps](docs/freedoom-36maps.png) |
-| Killed monsters drop items you can pick up | Start positions of all 36 maps, 160×100 |
-
 ---
 
 ## Quick start
