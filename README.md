@@ -10,7 +10,7 @@ The browser sends key presses, paints the palette indices it gets back, and acts
 
 It plays all 36 maps of [Freedoom: Phase 1](https://freedoom.github.io/) (E1M1–E4M9, BSD-3-Clause). The commercial DOOM.WAD is not used.
 
-![E1M1, rendered by ClickHouse at 640×400 with the status bar](docs/gameplay.png)
+![Playing E1M1 in the web page: every frame, the status bar and the game logic come from ClickHouse queries (320×200, 6-core Docker VM)](docs/gameplay.gif)
 
 | | |
 |---|---|
