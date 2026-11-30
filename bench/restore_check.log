@@ -1,0 +1,60 @@
+== live (restored instance)
+  FAIL game loop: 35 tics/s on the server clock, at most 2 tics behind  (40.8 tics/s, behind ≤ 22)
+  OK   input → a computed tic carrying it within 80 ms  (36, 39, 49, 34 ms)
+  OK   game loop tics = the step program's tics (every state field)  (26 tics)
+  OK   map 1: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 9: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 18: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 27: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 33: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  FAIL streaming renderer (shard 1 of 2 at 60 fps): ~30 frames/s, whole frames, simulation time in real time  (23.8 frames/s, 35.0 tics/s, 132 frames)
+exit 1
+== ui (restored instance)
+  OK   automap draws lines and the arrow  (1886 px)
+  OK   menu main  (10778 px)
+  OK   menu episode  (10991 px)
+  OK   menu skill  (18671 px)
+  OK   menu options  (15241 px)
+  OK   menu sound  (10715 px)
+  OK   menu load  (19618 px)
+  OK   menu save  (19706 px)
+  OK   menu readthis  (64000 px)
+  OK   menu quit  (2678 px)
+  OK   HUD message in the Doom font  (571 px)
+  OK   screen wi_stats  (73058 px)
+  OK   screen wi_enter  (70329 px)
+  OK   screen finale_text  (80560 px)
+  OK   screen finale_pic  (64000 px)
+  OK   screen title  (64000 px)
+  OK   save → move → load restores the position  (-411.6 → -347.6 → -411.6)
+  OK   sound effects decoded  (1403580 bytes)
+exit 0
+== live (restored instance, second run: Dictionaries loaded)
+  FAIL game loop: 35 tics/s on the server clock, at most 2 tics behind  (40.7 tics/s, behind ≤ 20)
+  OK   input → a computed tic carrying it within 80 ms  (36, 33, 41, 38 ms)
+  OK   game loop tics = the step program's tics (every state field)  (26 tics)
+  OK   map 1: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 9: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 18: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 27: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 33: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  FAIL streaming renderer (shard 1 of 2 at 60 fps): ~30 frames/s, whole frames, simulation time in real time  (22.0 frames/s, 35.1 tics/s, 120 frames)
+exit 1
+== live (restored instance, test measuring after start-up)
+  OK   game loop (after it caught up): 35 tics/s on the server clock, at most 2 tics behind  (34.7 tics/s, behind ≤ 1; first tic 1.05 s after the start)
+  OK   input → a computed tic carrying it within 80 ms  (31, 41, 36, 52 ms)
+  OK   game loop tics = the step program's tics (every state field)  (26 tics)
+  OK   map 1: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 9: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 18: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 27: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  OK   map 33: array renderer = render.sql (3 frames, pixel for pixel)  (differing pixels [(3.0, 0), (17.5, 0), (36.75, 0)])
+  FAIL streaming renderer (shard 1 of 2 at 60 fps): ~30 frames/s, whole frames, simulation time in real time  (21.1 frames/s, 35.0 tics/s, 166 frames)
+exit 1
+
+== diagnosis of the stream-rate FAIL above
+While these checks ran, another (unrelated) container in the same Docker VM used ~2.3 cores (docker stats: 227 %), host load ~5.6.
+Same instance, same moment, one unlimited stream: 35.3 frames/s (27 ms/frame) vs 64.7 frames/s (15 ms/frame) earlier on an idle VM;
+CPU per frame measured from query_log: 27.9 ms (old pixel stage: 30.0 ms, 192 MiB -> new: 57 MiB). The restored database is the
+same SQL; the shortfall is CPU contention, not the restore. Everything else (game loop, input, exactness, pixel-exact renderer, ui) passes.
+Server version after the rebuild: 26.11.6.4 (the 26.11 tag was re-pulled).

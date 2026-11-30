@@ -7,7 +7,7 @@ CH=${CH:-clickhouse client}
 DIR=$(cd "$(dirname "$0")" && pwd)/sql
 $CH --query "DROP DATABASE IF EXISTS doom SYNC"
 $CH --query "CREATE DATABASE doom"
-for f in 01_wad 02_map 03_graphics 04_dicts 05_level 06_hot 07_game 08_grid 09_sprites 10_programs 11_web 12_licenses 13_statusbar 14_anim_light 99_cleanup; do
+for f in 01_wad 02_map 03_graphics 04_dicts 05_level 06_hot 07_game 08_grid 09_sprites 10_programs 11_web 12_licenses 13_statusbar 14_anim_light 15_sim 99_cleanup; do
   s=$(date +%s%N)
   $CH --database doom --multiquery < "$DIR/$f.sql"
   printf "  %-12s %5d ms\n" "$f" $(( ($(date +%s%N) - s) / 1000000 ))

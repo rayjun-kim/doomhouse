@@ -264,7 +264,7 @@ SELECT session, toUInt8(M) AS map, mtick, arrayMap(r -> r.1, res) AS hp, arrayMa
          arrayFilter(m -> m.6 > 0, arrayMap((r, t, i) -> arrayMap(mk -> if(r.9 = 1 OR (r.8 = 1 AND t = 2035), (r.2, r.3, fl[r.4 + 1] + if(mk = 7, 16., 32.), if(mk = 7, 0., cos(atan2(r.15 - r.3, r.14 - r.2) + if(pw1[3] > mtick AND r.10 = 0, ((cityHash64(session, mtick, i, 12) % 65536) / 65536 - (cityHash64(session, mtick, i, 13) % 65536) / 65536) * 0.39, 0)) * if(skill = 5 AND mk <= 3, 20., [10., 10., 15., 20., 25., 25., 0.][mk])), if(mk = 7, 0., sin(atan2(r.15 - r.3, r.14 - r.2) + if(pw1[3] > mtick AND r.10 = 0, ((cityHash64(session, mtick, i, 12) % 65536) / 65536 - (cityHash64(session, mtick, i, 13) % 65536) / 65536) * 0.39, 0)) * if(skill = 5 AND mk <= 3, 20., [10., 10., 15., 20., 25., 25., 0.][mk])), mk, toUInt16(i), toUInt8(if(mk = 7, 2, 0)), now64(3)), (0., 0., 0., 0., 0., toUInt8(0), toUInt16(0), toUInt8(0), now64(3))), [toUInt8(multiIf(t = 2035, 7, t = 3001, 1, t = 3005, 2, t = 3003, 3, 4))])[1], res, types, arrayEnumerate(res)))), -32) AS mis,
        pw1 AS pw, sec1 AS secrets,
        arrayMap(r -> r.10, res) AS mtg,
-       arrayFilter(p -> p.1 > 0, arrayMap((r, i) -> (r.11, toUInt16(i), r.12), res, arrayEnumerate(res))) AS mpd,
+       arrayFilter(p -> p.1 > 0 AND p.3 > 0, arrayMap((r, i) -> (r.11, toUInt16(i), r.12), res, arrayEnumerate(res))) AS mpd,
        arraySlice(arrayConcat(mdoor0, arrayMap(r -> (r.13, mtick), arrayFilter(r -> r.13 > 0, res))), -16) AS mdoor,
        -- boss deaths (A_BossDeath): E1M8 all barons → line 65535; E2M8 cyberdemon / E3M8 spider mastermind → end of level
        toUInt8(greatest(boss0, multiIf(M = 8 AND NOT arrayExists((r, t) -> t = 3003 AND r.5 NOT IN (4, 5), res, types) AND has(types, 3003), 1,

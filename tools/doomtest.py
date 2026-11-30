@@ -14,6 +14,13 @@ usage: tools/doomtest.py [--host 127.0.0.1:9090] [--user default --password ''] 
     skills           things per skill, double ammo on skill 1, Nightmare respawn, switch textures
     ui               automap, menus, HUD text, intermission/ending screens, save/load, sound lumps
     bench            server-side time per program (median) and how much of it is query analysis
+    sim              v0.2 engine: deterministic prediction, rolling windows = one long window, generation guard,
+                     same game as the v0.1 programs (tic for tic), event re-prediction keeps the confirmed past
+    render2          v0.2 batched renderer: K frames in one query = K single-frame queries, tiles = full width, interpolation
+    sim36            v0.2 engine on all 36 maps: predict 35 tics with movement and fire, render a batch
+    live             v0.2 persistent queries: the game loop keeps 35 tics/s on the server clock, applies an input on the next tic,
+                     steps exactly like the step program; the array renderer = render.sql pixel for pixel (several maps);
+                     the streaming renderer delivers frames at the FPS limit
     png MAP OUT.png  save the start position view as a 320×200 PNG (to check the renderer)
 """
 import argparse, http.client, json, math, random, struct, sys, time, urllib.parse, uuid, zlib
@@ -372,6 +379,192 @@ elif A.test == 'bench':
         r = rows(f"SELECT round(quantile(0.5)(query_duration_ms)) ms, round(quantile(0.5)(ProfileEvents['QueryAnalysisMicroseconds']) / 1000) analysis "
                  f"FROM system.query_log WHERE log_comment = '{tag}' AND type = 2")[0]
         print(f"  {name:12s} {p.get('W', ''):>4} {r['ms']:6.0f} ms  (analysis {r['analysis']:.0f} ms)")
+
+elif A.test == 'sim':
+    # ── v0.2 predictive engine ──
+    FIELDS = [r_['name'] for r_ in rows("SELECT name FROM system.columns WHERE database = 'doom' AND table = 'sim_tl' AND name NOT IN ('session', 'slot', 'gen') ORDER BY position")]
+    def tl(s, a, b): return {r_['tick']: r_ for r_ in rows(f"SELECT * EXCEPT (session, slot, gen) FROM sim_tl WHERE session = {s} AND tick BETWEEN {a} AND {b} ORDER BY tick")}
+    gen = [0]
+    def predict(s, base, n, keys, wpn=0, live=False):
+        gen[0] += 1; q(P['sim_head'], sess=s, gen=gen[0], tick=base, keys=keys)
+        q(P['predict_live' if live else 'predict'], sess=s, gen=gen[0], tick=base, n=n, keys=keys, wpn=wpn)
+    K_FIRE_FWD = 1 | 8 | 256
+    s = S + 1; new_game(s, 1)
+    predict(s, 0, 70, K_FIRE_FWD, live=True); a = tl(s, 0, 70)
+    predict(s, 0, 70, K_FIRE_FWD, live=True); b = tl(s, 0, 70)
+    check("deterministic: the same base and input give the same 70 tics (every state field)", len(a) == 71 and a == b, f"{len(a)} snapshots")
+    # rolling windows: 0→35 then 35→70 (the second starts from the confirmed snapshot of tic 35) = one 0→70 window
+    predict(s, 0, 35, K_FIRE_FWD, live=True); predict(s, 35, 35, K_FIRE_FWD); c = tl(s, 0, 70)
+    diff = [t for t in a if a[t] != c.get(t)]
+    check("rolling windows 35 + 35 = one window of 70 (tic for tic)", not diff, f"first difference at tic {diff[:1]}")
+    # event at tic 11: the confirmed past (0..10, incl. 11 as the base) is kept, 12.. is recomputed with the new input and the window is 11..46
+    predict(s, 0, 35, K_FIRE_FWD, live=True); before = tl(s, 0, 35)
+    predict(s, 11, 35, 2 | 4); after = tl(s, 0, 46)
+    gens = rows(f"SELECT min(tick) lo, max(tick) hi FROM sim_tl WHERE session = {s} AND gen = {gen[0]}")[0]
+    check("event at tic 11: tics 0–11 unchanged, new window 11–46 with the new input",
+          all(before[t] == after[t] for t in range(0, 12)) and gens['lo'] == 11 and gens['hi'] == 46 and after[20]['x'] != before[20]['x'],
+          f"window {gens['lo']}–{gens['hi']}")
+    # generation guard: an outdated window (older generation than sim_head) writes nothing
+    q(P['sim_head'], sess=s, gen=gen[0] + 5, tick=0, keys=0)
+    q(P['predict'], sess=s, gen=gen[0] + 4, tick=11, n=35, keys=1, wpn=0)
+    stale = rows(f"SELECT count() n FROM sim_tl WHERE session = {s} AND gen = {gen[0] + 4}")[0]['n']
+    check("generation guard: a late, outdated prediction is discarded", stale == 0, f"{stale} rows written")
+    gen[0] += 5
+    # the same game as the v0.1 programs: combat tick then player tick, 1 tic each (v0.2 steps the player and the monsters
+    # from the previous tic's state, which is this order), on the same session id (same random numbers)
+    # compared: everything the game plays with (not the cosmetic effect/missile timestamps, which v0.1 takes from the wall clock)
+    PL = ['x', 'y', 'z', 'angle', 'momx', 'momy', 'sector', 'exited', 'fl', 'cl', 'mv', 'mp', 'inv', 'used', 'picked', 'msg']
+    MO = ['hp', 'mx', 'my', 'msec', 'ms', 'mt', 'health', 'armor', 'ammo', 'weapons', 'wcur', 'wcd', 'kills', 'dead', 'drops', 'pw', 'mtg', 'mpd']
+    z = rows("SELECT mi, x, y FROM mon_def WHERE map = 1 AND type = 3004 ORDER BY mi LIMIT 1")[0]
+    spot = None
+    for ang in range(0, 360, 30):   # a free spot 150 units from a zombie, facing it
+        s = S + 90; new_game(s, 1); a_ = math.radians(ang); x_, y_ = z['x'] + 150 * math.cos(a_), z['y'] + 150 * math.sin(a_)
+        place(s, x_, y_, a_ + math.pi); tick(s)
+        if abs(state(s)['x'] - x_) < 1: spot = (x_, y_, a_ + math.pi); break
+    def setup(s, m):
+        if m == -1: new_game(s, 1); place(s, *spot)
+        else: new_game(s, m)
+    for m, keyseq in ((1, [K_FIRE_FWD] * 20 + [256 | 4] * 20 + [1 | 64] * 20), (3, [1 | 256] * 30 + [256 | 8] * 30), (-1, [256] * 60 + [256 | 4] * 30 + [256 | 2] * 30)):
+        s = S + 100 + abs(m) + (50 if m < 0 else 0); setup(s, m); v1 = {}
+        for t, k in enumerate(keyseq, 1):
+            combat(s, k, 1); tick(s, k, 1)
+            pl = rows(f"SELECT * FROM player_live WHERE session = {s}")[0]; mo = rows(f"SELECT * FROM mon_live WHERE session = {s}")[0]
+            v1[t] = {**{c: pl[c] for c in PL}, **{c: mo[c] for c in MO}}
+        setup(s, m); gen[0] += 1; base = 0; v2 = {}
+        for t0 in range(0, len(keyseq), 10):   # one window per 10-tic input segment (the input changes on these boundaries), like events
+            gen[0] += 1; q(P['sim_head'], sess=s, gen=gen[0], tick=t0, keys=keyseq[t0])
+            q(P['predict_live' if t0 == 0 else 'predict'], sess=s, gen=gen[0], tick=t0, n=10, keys=keyseq[t0], wpn=0)
+            for t, r_ in tl(s, t0 + 1, t0 + 10).items(): v2[t] = {c: r_[c] for c in PL + MO}
+        if A.args and A.args[0] == 'debug':
+            for t in sorted(v1):
+                d_ = [(c, j, a_, b_) for c in ('mx', 'my', 'ms', 'mt', 'hp') for j, (a_, b_) in enumerate(zip(v1[t][c], v2[t][c])) if a_ != b_]
+                if d_: print('   tic', t, d_[:6]); break
+        dev = [0.]
+        def same(a_, b_):   # equal, floats up to rounding (1e-6); records the largest float deviation
+            if isinstance(a_, float) or isinstance(b_, float):
+                dev[0] = max(dev[0], abs(a_ - b_)); return abs(a_ - b_) <= 1e-6
+            if isinstance(a_, list) and isinstance(b_, list): return len(a_) == len(b_) and all(same(x, y) for x, y in zip(a_, b_))
+            return a_ == b_
+        bad = [(t, c) for t in v1 for c in PL + MO if not same(v1[t][c], v2[t][c])]
+        st_ = v2[len(keyseq)]
+        check(f"{'map ' + str(m) if m > 0 else 'E1M1 facing a zombie'}: {len(keyseq)} tics with moving, turning and firing = the v0.1 programs, tic for tic", not bad,
+              f"kills {st_['kills']}, health {st_['health']}, ammo {st_['ammo']}, largest float deviation {dev[0]:.1e}, first difference {bad[:2]}")
+
+elif A.test == 'render2':
+    s = S + 7; new_game(s, 1); W_, H_ = 320, 200
+    q(P['sim_head'], sess=s, gen=1, tick=0, keys=1 | 8); q(P['predict_live'], sess=s, gen=1, tick=0, n=40, keys=1 | 8, wpn=0)
+    def frames(K, t0, tstep=1.0, c0=0, c1=W_, rid=1):
+        q(P['frames_prep'], sess=s, rid=rid, K=K, t0=t0, tstep=tstep, pv_tick=0, pv_keys=0)
+        d = q(P['render_batch'] + '\nFORMAT RowBinary', sess=s, rid=rid, W=W_, H=H_, K=K, t0=t0, tstep=tstep, c0=c0, c1=c1)
+        fb = [bytearray(W_ * H_) for _ in range(K)]
+        for o in range(0, len(d), 5):
+            i = d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24; fb[i // (W_ * H_)][i % (W_ * H_)] = d[o + 4]
+        return fb
+    batch = frames(4, 5.0, 0.6)
+    single = [frames(1, 5.0 + k * 0.6)[0] for k in range(4)]
+    check("4 frames in one query = 4 single-frame queries (pixel for pixel)", batch == single, f"{sum(a != b for a, b in zip(batch, single))} frames differ")
+    left, right, full = frames(2, 9.0, 0.5, 0, 160), frames(2, 9.0, 0.5, 160, 320), frames(2, 9.0, 0.5)
+    merged = [bytearray(a[i] if i % W_ < 160 else b[i] for i in range(W_ * H_)) for a, b in zip(left, right)]
+    check("tiles (two column strips rendered by separate queries) = the full-width frame", merged == full)
+    f3 = frames(3, 10.0, 0.5)
+    check("interpolated frames between tics are distinct (no repeated frames)", len({bytes(x) for x in f3}) == 3)
+    q(P['frames_prep'], sess=s, rid=2, K=2, t0=12.0, tstep=0.5, pv_tick=0, pv_keys=0)
+    d = q(P['render_batch'] + '\nFORMAT RowBinary', sess=s, rid=2, W=W_, H=H_, K=2, t0=12.0, tstep=0.5, c0=0, c1=W_)
+    cov = len({d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24 for o in range(0, len(d), 5)})
+    check("frames are complete (every pixel of both frames drawn)", cov == 2 * W_ * H_, f"{cov} of {2 * W_ * H_} px")
+
+elif A.test == 'sim36':
+    for m in rows("SELECT map, name FROM mapinfo ORDER BY map"):
+        s = S + 300 + m['map']; t0 = time.time(); new_game(s, m['map'])
+        q(P['sim_head'], sess=s, gen=1, tick=0, keys=1 | 256)
+        q(P['predict_live'], sess=s, gen=1, tick=0, n=35, keys=1 | 8 | 256, wpn=0)
+        q(P['frames_prep'], sess=s, rid=0, K=2, t0=34.0, tstep=0.5, pv_tick=0, pv_keys=0)
+        n = len(q(P['render_batch'] + '\nFORMAT RowBinary', sess=s, rid=0, W=160, H=100, K=2, t0=34.0, tstep=0.5, c0=0, c1=160)) // 5
+        r_ = rows(f"SELECT count() c, max(tick) t FROM sim_tl WHERE session = {s}")[0]
+        check(f"{m['name']}: 36 snapshots (tic {r_['t']}), 2 frames {n} px", r_['c'] == 36 and r_['t'] == 35 and n >= 2 * 16000, f"{time.time() - t0:.1f}s")
+
+elif A.test == 'live':
+    import threading
+    def varint(b, o):
+        x = sh = 0
+        while True:
+            c = b[o]; o += 1; x |= (c & 0x7f) << sh; sh += 7
+            if c < 0x80: return x, o
+    def start(s, keys, gen=3, base=0):
+        q(P['sim_head'], sess=s, gen=gen, tick=base, keys=keys); q(P['predict_live'], sess=s, gen=gen, tick=base, n=1, keys=keys, wpn=0)
+        q(P['eng_input_set'], sess=s, keys=keys, wpn=0); q(P['eng_clock_set'], sess=s, gen=gen, t0=base + 1, paused=0)
+        qid = f'test_engine_{s}'
+        th = threading.Thread(target=lambda: _q_quiet(P['engine_live'], qid, sess=s, poll=0.002, life=60)); th.start(); time.sleep(0.4)
+        return qid, th
+    def _q_quiet(sql, qid, **p):
+        c = http.client.HTTPConnection(host, int(port), timeout=120)
+        qs = {'database': 'doom', 'async_insert': '0', 'query_id': qid}; qs.update({'param_' + k: str(v) for k, v in p.items()})
+        c.request('POST', '/?' + urllib.parse.urlencode(qs), body=sql.encode()); c.getresponse().read()
+    def where(s): return rows(P['eng_where'], sess=s)[0]
+    # 1) the game loop: real time, on time, inputs on the next tic, the same game as the one-shot step program
+    s = S + 1; new_game(s, 1); K = 1 | 8 | 256; t_start = time.time(); qid, th = start(s, K)
+    while where(s)['latest'] <= 1 and time.time() - t_start < 10: time.sleep(0.02)
+    first_tic = time.time() - t_start
+    time.sleep(2.0)   # the first tic comes once the query is planned; the loop then catches up on its clock (up to 8 tics a wake-up)
+    w0 = where(s); t0 = time.time(); lags = []
+    for _ in range(40): w = where(s); lags.append(w['TGT'] - w['latest']); time.sleep(0.05)
+    w1 = where(s); tps = (w1['latest'] - w0['latest']) / (time.time() - t0)
+    check("game loop (after it caught up): 35 tics/s on the server clock, at most 2 tics behind", 33.5 <= tps <= 36 and max(lags) <= 2,
+          f"{tps:.1f} tics/s, behind ≤ {max(lags)}; first tic {first_tic:.2f} s after the start")
+    lat = []
+    for k in (2 | 4, K, 32 | 256, K):
+        t0 = time.perf_counter(); q(P['eng_input_set'], sess=s, keys=k, wpn=0)
+        while rows(f"SELECT joinGet('doom.sim_tl', 'keys', toUInt64({s}), toUInt16({where(s)['latest']} % 1024)) k")[0]['k'] != k: pass
+        lat.append((time.perf_counter() - t0) * 1000); time.sleep(0.3)
+    check("input → a computed tic carrying it within 80 ms", max(lat) < 80, f"{', '.join(f'{x:.0f}' for x in lat)} ms")
+    time.sleep(1.2); B = where(s)['latest'] - 30
+    a = rows(f"SELECT * EXCEPT (session, slot, gen) FROM sim_tl WHERE session = {s} AND tick BETWEEN {B} AND {B + 25} ORDER BY tick")
+    q(f"KILL QUERY WHERE query_id = '{qid}' SYNC"); th.join()
+    q(P['sim_head'], sess=s, gen=99, tick=B, keys=K); q(P['predict'], sess=s, gen=99, tick=B, n=25, keys=K, wpn=0)
+    b = rows(f"SELECT * EXCEPT (session, slot, gen) FROM sim_tl WHERE session = {s} AND tick BETWEEN {B} AND {B + 25} ORDER BY tick")
+    check("game loop tics = the step program's tics (every state field)", a == b and len(a) == 26, f"{len(a)} tics")
+    # 2) the array renderer draws what render.sql draws (pixel for pixel), on several maps, moving and shooting
+    W_, H_ = 320, 200
+    def batch_frame(s, t):
+        q(P['frames_prep'], sess=s, rid=1, K=1, t0=t, tstep=1.0, pv_tick=0, pv_keys=0)
+        d = q(P['render_batch'] + '\nFORMAT RowBinary', sess=s, rid=1, W=W_, H=H_, K=1, t0=t, tstep=1.0, c0=0, c1=W_)
+        fb = bytearray(W_ * H_)
+        for o in range(0, len(d), 5): fb[d[o] | d[o + 1] << 8 | d[o + 2] << 16 | d[o + 3] << 24] = d[o + 4]
+        return fb
+    def arr_frame(s, t):
+        d = q(P['render_arr'] + '\nFORMAT RowBinary', sess=s, t=t, W=W_, H=H_); ln, o = varint(d, 16); px = d[o:o + ln]
+        fb = bytearray(W_ * H_)
+        for c in range(W_):
+            for r in range(H_): fb[r * W_ + c] = px[c * H_ + r]
+        return fb
+    for m in (1, 9, 18, 27, 33):
+        s = S + 20 + m; new_game(s, m); q(P['sim_head'], sess=s, gen=1, tick=0, keys=1 | 8); q(P['predict_live'], sess=s, gen=1, tick=0, n=40, keys=1 | 8 | 256, wpn=0)
+        bad = [(t, sum(x != y for x, y in zip(batch_frame(s, t), arr_frame(s, t)))) for t in (3.0, 17.5, 36.75)]
+        check(f"map {m}: array renderer = render.sql (3 frames, pixel for pixel)", all(d == 0 for _, d in bad), f"differing pixels {bad}")
+    # 3) the streaming renderer: frames at the FPS limit, simulation time advancing in real time
+    s = S + 40; new_game(s, 1); qid, th = start(s, 1 | 4)
+    frames = []
+    def stream():
+        c = http.client.HTTPConnection(host, int(port), timeout=60)
+        qs = {'database': 'doom', 'query_id': f'test_render_{s}', 'enable_http_compression': 0}
+        qs.update({'param_' + k: str(v) for k, v in dict(sess=s, map=1, W=W_, H=H_, fps=60, lag=1.35, life=8, shard=0, shards=2).items()})
+        c.request('POST', '/?' + urllib.parse.urlencode(qs), body=(P['render_live'] + '\nFORMAT RowBinary').encode()); r = c.getresponse(); buf = b''
+        while True:
+            ch = r.read1(1 << 20)
+            if not ch: break
+            buf += ch
+            while len(buf) >= 17:
+                n, t = struct.unpack_from('<Qd', buf, 0); ln, o = varint(buf, 16)
+                if len(buf) < o + ln: break
+                frames.append((time.perf_counter(), n, t, ln)); buf = buf[o + ln:]
+    time.sleep(2.0)   # the game loop catches up first
+    st_ = threading.Thread(target=stream); st_.start(); st_.join()
+    q(f"KILL QUERY WHERE query_id = '{qid}' SYNC"); th.join()
+    el = frames[-1][0] - frames[0][0] if len(frames) > 1 else 1   # from the first frame on (the query is planned before it)
+    fps_, tps_ = (len(frames) - 1) / el, (frames[-1][2] - frames[0][2]) / el if len(frames) > 1 else 0
+    check("streaming renderer (shard 1 of 2 at 60 fps): ~30 frames/s, whole frames, simulation time in real time",
+          24 <= fps_ <= 32 and all(f[3] == W_ * H_ for f in frames) and 33 <= tps_ <= 37 and len({f[1] for f in frames}) == len(frames),
+          f"{fps_:.1f} frames/s, {tps_:.1f} tics/s, {len(frames)} frames")
 
 elif A.test == 'png':
     m, out = int(A.args[0]), A.args[1]; s = S; new_game(s, m); tick(s); combat(s)
