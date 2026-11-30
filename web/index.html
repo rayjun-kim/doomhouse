@@ -113,7 +113,7 @@
       <table id="ctlTbl"></table>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="snd" checked> Sound</label> <button id="sndTest" title="Play a gunshot now to check that this browser outputs sound">Test</button> <span id="sndState" class="muted" style="font-size:11px">(starts with the game)</span>
-        In flight <select id="inf"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select>
+        In flight <select id="inf"></select>
       </div>
       <div style="margin-top:6px">
         <select id="res"></select>
@@ -571,13 +571,21 @@ async function calibrate(cores) {
   await ch(PROG.new_game, { sess: cs, map: 1, skill: 3 }, { async_insert: 0 }); await ch(PROG.mon_init, { sess: cs }, { async_insert: 0 });
   const ts = []; for (let i = 0; i < 3; i++) { const t0 = performance.now(); await ch(PROG.render + '\nFORMAT Null', { sess: cs, W: cfg.W, H: cfg.H }); ts.push(performance.now() - t0); }
   const lat = pct(ts, .5);
-  cfg.inflight = Math.max(1, Math.min(6, Math.max(1, cores - 1), Math.ceil(35 * lat / 1000 * 1.25)));
+  cfg.inflight = Math.max(1, Math.min(Math.max(1, cores - 1), Math.ceil(35 * lat / 1000 * 1.25)));
   log(`Frame query at ${cfg.W}×${cfg.H}: ${lat | 0} ms → ${cfg.inflight} requests in flight`, 'ok');
 }
 function initialConfig(cores) {
-  cfg.inflight = Math.max(1, Math.min(4, cores - 1));            // leave one core for ticks
-  cfg.tickEvery = cores >= 8 ? 2 : cores >= 4 ? 3 : 4;          // the render query interpolates movement between ticks (a tick query ≈ 80–100 ms on 2 cores)
-  cfg.inflight = Math.min(cfg.inflight, 6);
+    cores = Math.max(1, Math.floor(cores));
+
+    cfg.inflight = Math.max(1, cores - 1);
+    cfg.tickEvery = cores >= 8 ? 2 : cores >= 4 ? 3 : 4;
+
+    $('inf').innerHTML = Array.from(
+        { length: cores },
+        (_, i) => `<option>${i + 1}</option>`
+    ).join('');
+
+    $('inf').value = cfg.inflight;
 }
 function control() {
   const now = performance.now();
